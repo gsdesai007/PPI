@@ -45,6 +45,8 @@ def family_of(name: str) -> str:
         return "global: DSSP fractions"
     if name in ("g_log_len", "g_rel_pos"):
         return "global: length / relative position"
+    if name in ("g_rsa", "g_rsa_missing"):
+        return "global: mean RSA"
     base = name.split("@")[0]
     if base.startswith("aa_"):
         return "window: residue identity (one-hot)"
@@ -52,6 +54,8 @@ def family_of(name: str) -> str:
         return "window: PSSM"
     if base.startswith("dssp_"):
         return "window: DSSP"
+    if base in ("rsa", "rsa_missing"):
+        return "window: RSA (solvent accessibility)"
     return "other"
 
 
@@ -71,7 +75,7 @@ def main():
     names, thr = meta["feature_names"], meta["threshold"]
     model = xgb.XGBClassifier()
     model.load_model(str(root / "models" / "final_model_F.json"))
-    res, sets, y, g, is_train = load_sets(meta.get("esm_size", "35M"), tuple(meta.get("context_halves", ())))
+    res, sets, y, g, is_train = load_sets(meta.get("esm_size", "35M"), tuple(meta.get("context_halves", ())), meta.get("use_rsa", False))
     X = sets[meta["feature_set"]]
     assert X.shape[1] == len(names) == meta["n_features"]
     te_idx = np.flatnonzero(~is_train)

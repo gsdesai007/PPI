@@ -1,7 +1,9 @@
 """Handcrafted per-residue features with a sliding window (baseline features).
 
-Per residue: one-hot amino acid (20) + PSSM (20) + DSSP one-hot (9) = 49 values.
-(The reference paper also uses RSA -> 50 values; RSA is NOT available in the DeepPPISP pickles.)
+Per residue: one-hot amino acid (20) + PSSM (20) + DSSP one-hot (9) = 49 values, and with
+use_rsa=True also relative solvent accessibility + its missing flag = 51 values (the reference
+paper's 50th value is RSA). RSA is NOT in the DeepPPISP pickles; src/compute_rsa.py computes it
+from the PDB entries (unbound chains) into data/processed/rsa.parquet.
 Window = 2*half+1 residues centred on the target (default 7 -> 343 features). Positions that fall
 outside the protein are zero-filled; windows never cross protein boundaries.
 """
@@ -14,26 +16,36 @@ from data_loading import AA
 
 PSSM_COLS = [f"pssm_{i}" for i in range(1, 21)]
 DSSP_COLS = [f"dssp_{i}" for i in range(1, 10)]
+RSA_COLS = ["rsa", "rsa_missing"]
 PER_RES = 49
+PER_RES_RSA = 51
 
 
-def per_residue_matrix(res: pd.DataFrame) -> np.ndarray:
-    """(n_residues, 49) float32: one-hot aa, PSSM, DSSP."""
+def per_residue_width(use_rsa: bool) -> int:
+    return PER_RES_RSA if use_rsa else PER_RES
+
+
+def per_residue_matrix(res: pd.DataFrame, use_rsa: bool = False) -> np.ndarray:
+    """(n_residues, 49) float32: one-hot aa, PSSM, DSSP; with use_rsa also RSA + missing flag -> 51."""
     n = len(res)
     oh = np.zeros((n, 20), dtype=np.float32)
     oh[np.arange(n), res["aa_idx"].to_numpy()] = 1.0
-    return np.hstack([oh, res[PSSM_COLS].to_numpy(np.float32), res[DSSP_COLS].to_numpy(np.float32)])
+    cols = [oh, res[PSSM_COLS].to_numpy(np.float32), res[DSSP_COLS].to_numpy(np.float32)]
+    if use_rsa:
+        cols.append(res[RSA_COLS].to_numpy(np.float32))
+    return np.hstack(cols)
 
 
-def feature_names(half: int = 3) -> list[str]:
-    base = [f"aa_{a}" for a in AA] + PSSM_COLS + DSSP_COLS
+def feature_names(half: int = 3, use_rsa: bool = False) -> list[str]:
+    base = [f"aa_{a}" for a in AA] + PSSM_COLS + DSSP_COLS + (RSA_COLS if use_rsa else [])
     return [f"{b}@{o:+d}" for o in range(-half, half + 1) for b in base]
 
 
-def window_features(res: pd.DataFrame, half: int = 3) -> np.ndarray:
-    """(n_residues, (2*half+1)*49). `res` must be ordered by protein then position."""
-    base = per_residue_matrix(res)
-    out = np.zeros((len(res), (2 * half + 1) * PER_RES), dtype=np.float32)
+def window_features(res: pd.DataFrame, half: int = 3, use_rsa: bool = False) -> np.ndarray:
+    """(n_residues, (2*half+1)*49), or *51 with use_rsa. `res` must be ordered by protein then position."""
+    base = per_residue_matrix(res, use_rsa)
+    per = base.shape[1]
+    out = np.zeros((len(res), (2 * half + 1) * per), dtype=np.float32)
     pid = res["protein_id"].to_numpy()
     starts = np.r_[0, np.flatnonzero(pid[1:] != pid[:-1]) + 1, len(res)]
     for s, e in zip(starts[:-1], starts[1:]):
@@ -42,7 +54,7 @@ def window_features(res: pd.DataFrame, half: int = 3) -> np.ndarray:
         for k, off in enumerate(range(-half, half + 1)):
             src = np.arange(n) + off
             ok = (src >= 0) & (src < n)
-            out[s:e][ok, k * PER_RES : (k + 1) * PER_RES] = block[src[ok]]
+            out[s:e][ok, k * per : (k + 1) * per] = block[src[ok]]
     return out
 
 
@@ -73,23 +85,31 @@ GLOBAL_NAMES = (
     [f"g_comp_{a}" for a in AA] + [f"g_pssm_{i}" for i in range(1, 21)]
     + [f"g_dssp_{i}" for i in range(1, 10)] + ["g_log_len", "g_rel_pos"]
 )
+GLOBAL_NAMES_RSA = GLOBAL_NAMES[:49] + ["g_rsa", "g_rsa_missing"] + GLOBAL_NAMES[49:]
 
 
-def global_features(res: pd.DataFrame) -> np.ndarray:
+def global_names(use_rsa: bool = False) -> list[str]:
+    return GLOBAL_NAMES_RSA if use_rsa else GLOBAL_NAMES
+
+
+def global_features(res: pd.DataFrame, use_rsa: bool = False) -> np.ndarray:
     """(n_residues, 51) whole-chain context: amino-acid composition (20), mean PSSM (20),
     DSSP state fractions (9), log length, relative position of the residue in the chain.
+    With use_rsa the chain's mean RSA and mean missing-RSA fraction are inserted after the DSSP
+    fractions -> 53 columns (see global_names for the matching order).
 
     This is a compact stand-in for the paper's whole-chain block (500 residues x 50 values, whose
     dimensionality the paper does not reconcile with its stated 507-unit input layer). All but the
     last column are CONSTANT within a protein, so they can leak under residue-level random splits.
     """
-    base = per_residue_matrix(res)
-    out = np.zeros((len(res), 51), dtype=np.float32)
+    base = per_residue_matrix(res, use_rsa)
+    per = base.shape[1]
+    out = np.zeros((len(res), per + 2), dtype=np.float32)
     pid = res["protein_id"].to_numpy()
     starts = np.r_[0, np.flatnonzero(pid[1:] != pid[:-1]) + 1, len(res)]
     for s, e in zip(starts[:-1], starts[1:]):
         n = e - s
-        out[s:e, :49] = base[s:e].mean(axis=0)
-        out[s:e, 49] = np.log(n)
-        out[s:e, 50] = np.arange(n) / max(n - 1, 1)
+        out[s:e, :per] = base[s:e].mean(axis=0)
+        out[s:e, per] = np.log(n)
+        out[s:e, per + 1] = np.arange(n) / max(n - 1, 1)
     return out

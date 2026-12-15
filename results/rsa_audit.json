@@ -1,0 +1,74 @@
+{
+  "n_proteins": 422,
+  "n_residues": 88040,
+  "residues_with_rsa": 88040,
+  "residue_coverage": 1.0,
+  "proteins_full_coverage": 422,
+  "proteins_coverage_below_0.9": 0,
+  "proteins_failed": 0,
+  "failures": [],
+  "worst_coverage": [
+    {
+      "protein_id": "1acb_I",
+      "coverage": 1.0,
+      "identity": 1.0
+    },
+    {
+      "protein_id": "1ay7_A",
+      "coverage": 1.0,
+      "identity": 1.0
+    },
+    {
+      "protein_id": "1ay7_B",
+      "coverage": 1.0,
+      "identity": 1.0
+    },
+    {
+      "protein_id": "1c1y_B",
+      "coverage": 1.0,
+      "identity": 1.0
+    },
+    {
+      "protein_id": "1e96_B",
+      "coverage": 1.0,
+      "identity": 1.0
+    },
+    {
+      "protein_id": "1euv_A",
+      "coverage": 1.0,
+      "identity": 1.0
+    },
+    {
+      "protein_id": "1euv_B",
+      "coverage": 1.0,
+      "identity": 1.0
+    },
+    {
+      "protein_id": "1f60_A",
+      "coverage": 1.0,
+      "identity": 1.0
+    },
+    {
+      "protein_id": "1f60_B",
+      "coverage": 1.0,
+      "identity": 1.0
+    },
+    {
+      "protein_id": "1ggp_A",
+      "coverage": 1.0,
+      "identity": 1.0
+    }
+  ],
+  "mean_identity_over_mapped": 0.9992,
+  "proteins_identity_below_0.95": 2,
+  "rsa_mean": 0.2639,
+  "rsa_quantiles": {
+    "0.05": 0.0,
+    "0.25": 0.0509,
+    "0.5": 0.2268,
+    "0.75": 0.4306,
+    "0.95": 0.6756
+  },
+  "rsa_over_1": 174,
+  "seconds": 185.5
+}

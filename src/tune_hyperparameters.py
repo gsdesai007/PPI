@@ -5,7 +5,9 @@ Objective = mean PR-AUC over inner folds (threshold-free, so not affected by thr
 validation fold, which is slightly optimistic but only ranks trials; the final evaluation (final_evaluation.py) uses clean splits.
 The search uses a faster learning rate (default 0.1) with median pruning to keep it affordable on CPU; the final models are
 then trained at learning rate 0.05 with early stopping (final_evaluation.py). Progress is saved after every trial.
-Usage: python -X utf8 src/tune_hyperparameters.py [--trials 16] [--lr 0.1] [--set F]
+Usage: python -X utf8 src/tune_hyperparameters.py [--trials 16] [--lr 0.1] [--set F] [--rsa]
+With --rsa the feature set includes relative solvent accessibility and the results are written to
+results/best_params_<set>_rsa.json / hyperparameter_tuning_<set>_rsa.csv, leaving the no-RSA files alone.
 """
 from __future__ import annotations
 
@@ -28,10 +30,12 @@ def main():
     ap.add_argument("--lr", type=float, default=0.1, help="faster learning rate used only during the search")
     ap.add_argument("--set", default="F")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--rsa", action="store_true", help="include RSA features (data/processed/rsa.parquet)")
     a = ap.parse_args()
+    tag = a.set + ("_rsa" if a.rsa else "")
     optuna.logging.set_verbosity(optuna.logging.WARNING)
 
-    res, sets, y, g, is_train = load_sets()
+    res, sets, y, g, is_train = load_sets(use_rsa=a.rsa)
     X = sets[a.set][is_train]
     yt, gt = y[is_train], g[is_train]
     folds = list(GroupKFold(3).split(X, yt, gt))
@@ -68,12 +72,12 @@ def main():
     def save_progress(study, trial):                       # written after EVERY trial, so an interruption loses nothing
         out = root / "results"
         study.trials_dataframe(attrs=("number", "value", "state", "params", "user_attrs", "duration")).to_csv(
-            out / f"hyperparameter_tuning_{a.set}.csv", index=False)
+            out / f"hyperparameter_tuning_{tag}.csv", index=False)
         done = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
         if done:
             b = study.best_trial
-            (out / f"best_params_{a.set}.json").write_text(json.dumps({
-                "set": a.set, "best_value": b.value, "best_params": b.params, "tuning_learning_rate": a.lr,
+            (out / f"best_params_{tag}.json").write_text(json.dumps({
+                "set": a.set, "use_rsa": a.rsa, "best_value": b.value, "best_params": b.params, "tuning_learning_rate": a.lr,
                 "reference_trial_value": study.trials[0].value, "n_trials_done": len(study.trials),
                 "n_complete": len(done), "n_pruned": sum(t.state == optuna.trial.TrialState.PRUNED for t in study.trials),
                 "best_iterations": b.user_attrs.get("best_iterations")}, indent=2), encoding="utf-8")

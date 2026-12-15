@@ -1,0 +1,25 @@
+{
+  "set": "F",
+  "use_rsa": true,
+  "best_value": 0.4566584163161349,
+  "best_params": {
+    "max_depth": 9,
+    "min_child_weight": 2,
+    "subsample": 0.9926332596443752,
+    "colsample_bytree": 0.43787454257393854,
+    "reg_lambda": 7.22573309470326,
+    "reg_alpha": 0.0316164701068613,
+    "gamma": 0.0391751767739108,
+    "spw": "none"
+  },
+  "tuning_learning_rate": 0.1,
+  "reference_trial_value": 0.45198394844776485,
+  "n_trials_done": 16,
+  "n_complete": 4,
+  "n_pruned": 12,
+  "best_iterations": [
+    781,
+    641,
+    799
+  ]
+}

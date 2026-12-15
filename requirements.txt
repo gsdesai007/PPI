@@ -5,6 +5,7 @@ scipy>=1.13
 scikit-learn>=1.5
 xgboost>=2.0
 matplotlib>=3.8
+biopython>=1.83      # RSA: mmCIF parsing + Shrake-Rupley SASA (src/compute_rsa.py)
 torch>=2.2
 transformers>=4.40
 ctgan>=0.10

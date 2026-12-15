@@ -2,7 +2,7 @@
 
 Feature sets (rows aligned with data/processed/residues.parquet)
   H  handcrafted: 7-residue window (one-hot + PSSM + DSSP) + global block                     394
-  F  fused: ESM-2 + handcrafted window + global block   (final model)        1034 with 150M (874 with 35M)
+  F  fused: ESM-2 + handcrafted window + global block   (final model)   1050 with 150M + RSA (1034 without RSA)
   S  sequence-only: ESM-2 + amino-acid composition + log length + relative position     662 with 150M (502 with 35M)
      (S needs no PSSM/DSSP, so it is the only set that can score a brand-new FASTA sequence -> demo model)
 """
@@ -20,10 +20,18 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
 FIXED = dict(objective="binary:logistic", tree_method="hist", n_jobs=int(os.environ.get("PPI_N_JOBS", "-1")), eval_metric="aucpr", learning_rate=0.05)
-S_GLOBAL_COLS = list(range(20)) + [49, 50]          # composition (20), log length, relative position
+def s_global_cols(use_rsa: bool = False) -> list[int]:
+    """Columns of the global block used by set S: composition (20), log length, relative position.
+    The last two sit at the end of the block, which is 2 wider when RSA is included."""
+    per = 51 if use_rsa else 49
+    return list(range(20)) + [per, per + 1]
+
+
+S_GLOBAL_COLS = s_global_cols(False)                # kept for callers that predate the RSA option
 
 # ---- the one place that decides the language model and the wider-context features used by the final + demo models
-ESM_SIZE = "150M"           # embeddings in data/processed/esm2_<ESM_SIZE>.npy (35M: 480-d, 150M: 640-d); 150M beat 35M (esm_size_comparison)
+ESM_SIZE = "150M"           # embeddings in data/processed/esm2_<ESM_SIZE>.npy (35M: 480-d, 150M: 640-d, 650M: 1280-d); 150M beat 35M (esm_size_comparison)
+USE_RSA = True              # add relative solvent accessibility (data/processed/rsa.parquet) to the window + global blocks
 CTX_HALVES: tuple = ()       # mean ESM-2 embedding of residues within +-h, one block per h; () = none (context_experiment: no gain)
 
 
@@ -31,17 +39,37 @@ def context_blocks(esm: np.ndarray, groups: np.ndarray, halves=None) -> list:
     return [window_mean(esm, groups, h) for h in (CTX_HALVES if halves is None else halves)]
 
 
-def load_sets(esm_name: str | None = None, ctx_halves=None):
+def add_rsa(res: pd.DataFrame) -> pd.DataFrame:
+    """Merge data/processed/rsa.parquet onto the residue table (columns rsa, rsa_missing).
+
+    Written by src/compute_rsa.py from the PDB entries, with SASA computed on each protein's own
+    chains in isolation (unbound form) so the interface is not buried and the labels cannot leak.
+    """
+    path = root / "data" / "processed" / "rsa.parquet"
+    if not path.exists():
+        raise FileNotFoundError(f"{path} missing - run: python -X utf8 src/compute_rsa.py --download")
+    rsa = pd.read_parquet(path)
+    n = len(res)
+    out = res.merge(rsa, on=["protein_id", "position"], how="left", validate="one_to_one")
+    assert len(out) == n and not out["rsa"].isna().any(), "rsa.parquet does not cover every residue"
+    return out
+
+
+def load_sets(esm_name: str | None = None, ctx_halves=None, use_rsa: bool | None = None):
     """Feature sets (column order is fixed and mirrored by final_evaluation.names_for and inference.features_S):
     H = window + global;  F = ESM + context + window + global;  S = ESM + composition/length/position + context."""
     esm_name = esm_name or ESM_SIZE
+    use_rsa = USE_RSA if use_rsa is None else use_rsa
     res = pd.read_parquet(root / "data" / "processed" / "residues.parquet")
+    if use_rsa:
+        res = add_rsa(res)
     esm = np.load(root / "data" / "processed" / f"esm2_{esm_name}.npy").astype(np.float32)
     assert len(esm) == len(res)
     g = res["protein_id"].to_numpy()
     ctx = context_blocks(esm, g, ctx_halves)
-    loc, glo = window_features(res, 3), global_features(res)
-    sets = {"H": np.hstack([loc, glo]), "F": np.hstack([esm, *ctx, loc, glo]), "S": np.hstack([esm, glo[:, S_GLOBAL_COLS], *ctx])}
+    loc, glo = window_features(res, 3, use_rsa), global_features(res, use_rsa)
+    sg = s_global_cols(use_rsa)
+    sets = {"H": np.hstack([loc, glo]), "F": np.hstack([esm, *ctx, loc, glo]), "S": np.hstack([esm, glo[:, sg], *ctx])}
     y = res["label"].to_numpy()
     g = res["protein_id"].to_numpy()
     is_train = (res["split"] == "train").to_numpy()

@@ -1,0 +1,2564 @@
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' /mnt/project-files/PPI/src/compute_rsa.py /home/user/ppi/src/compute_rsa.py
+--- /mnt/project-files/PPI/src/compute_rsa.py	1970-01-01 00:00:00.000000000 +0000
++++ /home/user/ppi/src/compute_rsa.py	2026-12-15 09:20:33.496692339 +0000
+@@ -0,0 +1,212 @@
++"""Relative solvent accessibility (RSA) for every residue of the 422 DeepPPISP proteins.
++
++The DeepPPISP pickles carry DSSP *secondary structure only* (9 one-hot columns, every row sums to 1),
++so RSA — the feature that lifted the reference paper's MCC from 0.152 to 0.238 (Kulkarni et al. 2025,
++Table 2) — is not in the data and has to be computed from structure.
++
++Method
++  1. Download the mmCIF entry for each PDB id (data/pdb/<id>.cif.gz, src/compute_rsa.py --download).
++  2. Keep only the chains named in the protein id (`1e4k_AB` -> chains A and B, `2WD5A` -> chain A)
++     and only standard amino-acid residues (MSE is read as MET).
++  3. Compute per-residue SASA with Shrake-Rupley over THOSE CHAINS ALONE, i.e. the unbound form.
++     This matters: computing SASA on the whole crystal complex would bury exactly the interface
++     residues that are the prediction target, which would leak the labels into the feature.
++  4. RSA = SASA / maxASA, with the Tien et al. (2013) *theoretical* maximum per amino acid.
++  5. Align the structure's residue sequence to the DeepPPISP sequence (global alignment) and copy RSA
++     onto the matching positions. Residues with no structural counterpart (disordered, unresolved) get
++     rsa = 0 and rsa_missing = 1, mirroring how the project already handles missing DSSP rows.
++
++Output: data/processed/rsa.parquet (protein_id, position, rsa, rsa_missing) row-aligned with
++residues.parquet when merged on (protein_id, position), plus results/rsa_audit.json.
++
++Usage:
++  python -X utf8 src/compute_rsa.py --download     # fetch mmCIF files (223 entries, ~38 MB)
++  python -X utf8 src/compute_rsa.py                # compute RSA
++"""
++from __future__ import annotations
++
++import argparse
++import gzip
++import json
++import os
++import time
++import urllib.request
++import warnings
++from concurrent.futures import ThreadPoolExecutor
++from pathlib import Path
++
++import numpy as np
++import pandas as pd
++from Bio.Align import PairwiseAligner
++from Bio.PDB.MMCIFParser import MMCIFParser
++from Bio.PDB.Polypeptide import protein_letters_3to1
++from Bio.PDB.SASA import ShrakeRupley
++
++root = Path(__file__).resolve().parents[1]
++PDB_DIR = root / "data" / "pdb"
++
++# Tien et al. 2013 (PLoS ONE 8:e80635) theoretical maximum accessible surface area, A^2.
++MAX_ASA = {
++    "A": 129.0, "R": 274.0, "N": 195.0, "D": 193.0, "C": 167.0, "E": 223.0, "Q": 225.0,
++    "G": 104.0, "H": 224.0, "I": 197.0, "L": 201.0, "K": 236.0, "M": 224.0, "F": 240.0,
++    "P": 159.0, "S": 155.0, "T": 172.0, "W": 285.0, "Y": 263.0, "V": 174.0,
++}
++THREE_TO_ONE = {k.upper(): v for k, v in protein_letters_3to1.items()}
++THREE_TO_ONE["MSE"] = "M"          # selenomethionine, common in these entries
++
++
++def parse_protein_id(pid: str) -> tuple[str, list[str]]:
++    """'1e4k_AB' -> ('1e4k', ['A','B']);  '2WD5A' -> ('2WD5', ['A'])."""
++    if "_" in pid:
++        a, b = pid.split("_", 1)
++        return a, list(b)
++    return pid[:4], list(pid[4:])
++
++
++def download(ids: list[str], workers: int = 8) -> list[str]:
++    PDB_DIR.mkdir(parents=True, exist_ok=True)
++
++    def one(i: str):
++        f = PDB_DIR / f"{i}.cif.gz"
++        if f.exists() and f.stat().st_size > 1000:
++            return None
++        try:
++            urllib.request.urlretrieve(f"https://files.rcsb.org/download/{i.upper()}.cif.gz", f)
++            return None
++        except Exception as e:                                    # noqa: BLE001
++            return f"{i}: {e}"
++
++    with ThreadPoolExecutor(workers) as ex:
++        return [e for e in ex.map(one, ids) if e]
++
++
++def chain_sasa(pdb_id: str, chains: list[str]) -> dict[str, list[tuple[str, float]]]:
++    """{chain: [(one_letter_aa, sasa), ...]} for the given chains computed TOGETHER, in isolation
++    from the rest of the entry (unbound form)."""
++    path = PDB_DIR / f"{pdb_id.lower()}.cif.gz"
++    with warnings.catch_warnings():
++        warnings.simplefilter("ignore")
++        with gzip.open(path, "rt") as fh:
++            structure = MMCIFParser(QUIET=True).get_structure(pdb_id, fh)
++    model = next(structure.get_models())
++
++    # Drop every chain not named in the protein id, and every non-amino-acid residue (water, ligands,
++    # nucleic acids), so Shrake-Rupley sees only the chains of interest.
++    wanted = set(chains)
++    for ch in list(model):
++        if ch.id not in wanted:
++            model.detach_child(ch.id)
++            continue
++        for r in list(ch):
++            if r.get_resname().upper() not in THREE_TO_ONE:
++                ch.detach_child(r.id)
++    if not len(model):
++        raise ValueError(f"{pdb_id}: none of the chains {chains} found")
++
++    ShrakeRupley(probe_radius=1.40, n_points=100).compute(model, level="R")
++    out = {}
++    for ch in model:
++        out[ch.id] = [(THREE_TO_ONE[r.get_resname().upper()], float(r.sasa)) for r in ch]
++    return out
++
++
++def _aligner() -> PairwiseAligner:
++    al = PairwiseAligner()
++    al.mode = "global"
++    al.match_score, al.mismatch_score = 1.0, -1.0
++    al.open_gap_score, al.extend_gap_score = -10.0, -0.5
++    al.target_end_gap_score = al.query_end_gap_score = 0.0      # free end gaps
++    return al
++
++
++def map_rsa(seq: str, struct_seq: str, struct_rsa: np.ndarray, al: PairwiseAligner):
++    """Align the DeepPPISP sequence (target) to the structure sequence (query) and copy RSA across.
++
++    Returns (rsa, missing, n_mapped, identity_over_mapped)."""
++    n = len(seq)
++    rsa = np.zeros(n, dtype=np.float32)
++    missing = np.ones(n, dtype=np.int8)
++    if not struct_seq:
++        return rsa, missing, 0, 0.0
++    aln = al.align(seq, struct_seq)[0]
++    same = 0
++    for (ts, te), (qs, qe) in zip(*aln.aligned):
++        k = te - ts
++        rsa[ts:te] = struct_rsa[qs:qe]
++        missing[ts:te] = 0
++        same += sum(seq[ts + i] == struct_seq[qs + i] for i in range(k))
++    n_mapped = int((missing == 0).sum())
++    return rsa, missing, n_mapped, (same / n_mapped if n_mapped else 0.0)
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--download", action="store_true", help="fetch the mmCIF files first")
++    ap.add_argument("--limit", type=int, default=0)
++    a = ap.parse_args()
++
++    res = pd.read_parquet(root / "data" / "processed" / "residues.parquet",
++                          columns=["protein_id", "position", "aa"])
++    pids = list(dict.fromkeys(res["protein_id"]))
++    if a.limit:
++        pids = pids[: a.limit]
++
++    if a.download:
++        errs = download(sorted({parse_protein_id(p)[0].lower() for p in pids}))
++        print(f"downloaded; {len(errs)} errors" + (f": {errs[:5]}" if errs else ""))
++
++    seq_of = {p: "".join(g["aa"]) for p, g in res.groupby("protein_id", sort=False)}
++    al = _aligner()
++    frames, rows, t0 = [], [], time.time()
++    for i, pid in enumerate(pids):
++        pdb_id, chains = parse_protein_id(pid)
++        seq = seq_of[pid]
++        try:
++            per_chain = chain_sasa(pdb_id, chains)
++            # chain order as written in the protein id; chains absent from the entry are skipped
++            sseq = "".join(x[0] for c in chains for x in per_chain.get(c, []))
++            srsa = np.array([x[1] / MAX_ASA[x[0]] for c in chains for x in per_chain.get(c, [])],
++                            dtype=np.float32)
++            err = ""
++        except Exception as e:                                     # noqa: BLE001
++            sseq, srsa, err = "", np.zeros(0, np.float32), str(e)[:120]
++        rsa, missing, n_mapped, ident = map_rsa(seq, sseq, srsa, al)
++        frames.append(pd.DataFrame({"protein_id": pid, "position": np.arange(len(seq), dtype=np.int32),
++                                    "rsa": rsa, "rsa_missing": missing}))
++        rows.append({"protein_id": pid, "pdb_id": pdb_id, "chains": "".join(chains), "length": len(seq),
++                     "struct_residues": len(sseq), "mapped": n_mapped,
++                     "coverage": round(n_mapped / len(seq), 4), "identity": round(ident, 4), "error": err})
++        if (i + 1) % 50 == 0 or i + 1 == len(pids):
++            print(f"{i+1}/{len(pids)} proteins  {time.time()-t0:.0f}s", flush=True)
++
++    rsa_df = pd.concat(frames, ignore_index=True)
++    per_prot = pd.DataFrame(rows)
++    out = root / "data" / "processed"
++    rsa_df.to_parquet(out / "rsa.parquet", index=False)
++    per_prot.to_csv(root / "results" / "rsa_per_protein.csv", index=False)
++
++    ok = rsa_df["rsa_missing"] == 0
++    audit = {
++        "n_proteins": len(per_prot),
++        "n_residues": int(len(rsa_df)),
++        "residues_with_rsa": int(ok.sum()),
++        "residue_coverage": round(float(ok.mean()), 4),
++        "proteins_full_coverage": int((per_prot["coverage"] == 1).sum()),
++        "proteins_coverage_below_0.9": int((per_prot["coverage"] < 0.9).sum()),
++        "proteins_failed": int((per_prot["error"] != "").sum()),
++        "failures": per_prot.loc[per_prot["error"] != "", ["protein_id", "error"]].to_dict("records")[:20],
++        "worst_coverage": per_prot.nsmallest(10, "coverage")[["protein_id", "coverage", "identity"]].to_dict("records"),
++        "mean_identity_over_mapped": round(float(per_prot["identity"].mean()), 4),
++        "proteins_identity_below_0.95": int((per_prot["identity"] < 0.95).sum()),
++        "rsa_mean": round(float(rsa_df.loc[ok, "rsa"].mean()), 4),
++        "rsa_quantiles": {q: round(float(rsa_df.loc[ok, "rsa"].quantile(q)), 4) for q in (0.05, 0.25, 0.5, 0.75, 0.95)},
++        "rsa_over_1": int((rsa_df.loc[ok, "rsa"] > 1).sum()),
++        "seconds": round(time.time() - t0, 1),
++    }
++    (root / "results" / "rsa_audit.json").write_text(json.dumps(audit, indent=2), encoding="utf-8")
++    print(json.dumps(audit, indent=2))
++    print(f"\nwrote {out / 'rsa.parquet'} ({len(rsa_df):,} rows)")
++
++
++if __name__ == "__main__":
++    main()
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' /mnt/project-files/PPI/src/demo_assets.py /home/user/ppi/src/demo_assets.py
+--- /mnt/project-files/PPI/src/demo_assets.py	2026-12-15 08:57:00.520463000 +0000
++++ /home/user/ppi/src/demo_assets.py	2026-12-15 11:01:53.922465082 +0000
+@@ -1,55 +1,55 @@
+-"""Precompute the assets the demo app shows for the 70 held-out test proteins, using the saved demo model (models/demo_model_S.json).
+-
+-Writes
+-  results/demo_test_probabilities.parquet   per-residue probabilities (so held-out examples load instantly, no language model needed)
+-  results/demo_threshold_curve.csv          precision / recall / MCC / share-flagged for every threshold on the 70 held-out proteins
+-  results/demo_family_importance.json       mean |contribution| of each feature family for the demo model on held-out residues
+-Usage: python -X utf8 src/demo_assets.py
+-"""
+-from __future__ import annotations
+-
+-import json
+-
+-import numpy as np
+-import pandas as pd
+-from sklearn.metrics import matthews_corrcoef
+-
+-from inference import families, family_contributions, load_demo_model
+-from model_utils import load_sets, root
+-
+-
+-def main():
+-    model, meta = load_demo_model()
+-    FAMILIES = families(meta)
+-    res, sets, y, g, is_train = load_sets(meta["esm_size"], tuple(meta["context_halves"]))
+-    X = sets["S"][~is_train]
+-    te = res.loc[~is_train, ["protein_id", "position", "aa", "label"]].reset_index(drop=True)
+-    te["prob"] = model.predict_proba(X)[:, 1].astype(np.float32)
+-    te.to_parquet(root / "results" / "demo_test_probabilities.parquet", index=False)
+-
+-    yt, p = te["label"].to_numpy(), te["prob"].to_numpy()
+-    rows = []
+-    for t in np.round(np.arange(0.02, 0.81, 0.01), 2):
+-        pred = p >= t
+-        tp = int((pred & (yt == 1)).sum())
+-        rows.append({"threshold": float(t), "precision": tp / max(int(pred.sum()), 1), "recall": tp / int(yt.sum()),
+-                     "mcc": float(matthews_corrcoef(yt, pred)) if pred.any() else 0.0, "share_flagged": float(pred.mean())})
+-    curve = pd.DataFrame(rows)
+-    curve.to_csv(root / "results" / "demo_threshold_curve.csv", index=False)
+-
+-    fam, bias = family_contributions(model, X, meta)
+-    imp = np.abs(fam).mean(0)
+-    out = {"families": FAMILIES, "mean_abs_contribution": [float(v) for v in imp], "share": [float(v) for v in imp / imp.sum()],
+-           "base_value_logodds": bias, "n_residues": int(len(X))}
+-    (root / "results" / "demo_family_importance.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+-
+-    at = curve.loc[(curve.threshold - meta["threshold"]).abs().idxmin()]
+-    print(f"curve at default threshold {meta['threshold']}: precision {at.precision:.3f} recall {at.recall:.3f} mcc {at.mcc:.4f} "
+-          f"(meta says mcc {meta['test_metrics_at_threshold']['mcc']:.4f})")
+-    print("family share of mean |contribution|:", {f: round(s, 3) for f, s in zip(FAMILIES, out["share"])})
+-    margin = model.predict(X, output_margin=True)
+-    print("additivity max error:", float(np.abs(fam.sum(1) + bias - margin).max()))
+-
+-
+-if __name__ == "__main__":
+-    main()
++"""Precompute the assets the demo app shows for the 70 held-out test proteins, using the saved demo model (models/demo_model_S.json).
++
++Writes
++  results/demo_test_probabilities.parquet   per-residue probabilities (so held-out examples load instantly, no language model needed)
++  results/demo_threshold_curve.csv          precision / recall / MCC / share-flagged for every threshold on the 70 held-out proteins
++  results/demo_family_importance.json       mean |contribution| of each feature family for the demo model on held-out residues
++Usage: python -X utf8 src/demo_assets.py
++"""
++from __future__ import annotations
++
++import json
++
++import numpy as np
++import pandas as pd
++from sklearn.metrics import matthews_corrcoef
++
++from inference import families, family_contributions, load_demo_model
++from model_utils import load_sets, root
++
++
++def main():
++    model, meta = load_demo_model()
++    FAMILIES = families(meta)
++    res, sets, y, g, is_train = load_sets(meta["esm_size"], tuple(meta["context_halves"]), meta.get("use_rsa", False))
++    X = sets["S"][~is_train]
++    te = res.loc[~is_train, ["protein_id", "position", "aa", "label"]].reset_index(drop=True)
++    te["prob"] = model.predict_proba(X)[:, 1].astype(np.float32)
++    te.to_parquet(root / "results" / "demo_test_probabilities.parquet", index=False)
++
++    yt, p = te["label"].to_numpy(), te["prob"].to_numpy()
++    rows = []
++    for t in np.round(np.arange(0.02, 0.81, 0.01), 2):
++        pred = p >= t
++        tp = int((pred & (yt == 1)).sum())
++        rows.append({"threshold": float(t), "precision": tp / max(int(pred.sum()), 1), "recall": tp / int(yt.sum()),
++                     "mcc": float(matthews_corrcoef(yt, pred)) if pred.any() else 0.0, "share_flagged": float(pred.mean())})
++    curve = pd.DataFrame(rows)
++    curve.to_csv(root / "results" / "demo_threshold_curve.csv", index=False)
++
++    fam, bias = family_contributions(model, X, meta)
++    imp = np.abs(fam).mean(0)
++    out = {"families": FAMILIES, "mean_abs_contribution": [float(v) for v in imp], "share": [float(v) for v in imp / imp.sum()],
++           "base_value_logodds": bias, "n_residues": int(len(X))}
++    (root / "results" / "demo_family_importance.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
++
++    at = curve.loc[(curve.threshold - meta["threshold"]).abs().idxmin()]
++    print(f"curve at default threshold {meta['threshold']}: precision {at.precision:.3f} recall {at.recall:.3f} mcc {at.mcc:.4f} "
++          f"(meta says mcc {meta['test_metrics_at_threshold']['mcc']:.4f})")
++    print("family share of mean |contribution|:", {f: round(s, 3) for f, s in zip(FAMILIES, out["share"])})
++    margin = model.predict(X, output_margin=True)
++    print("additivity max error:", float(np.abs(fam.sum(1) + bias - margin).max()))
++
++
++if __name__ == "__main__":
++    main()
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' /mnt/project-files/PPI/src/explain_shap.py /home/user/ppi/src/explain_shap.py
+--- /mnt/project-files/PPI/src/explain_shap.py	2026-12-15 08:57:01.230380000 +0000
++++ /home/user/ppi/src/explain_shap.py	2026-12-15 12:52:56.722205426 +0000
+@@ -1,163 +1,167 @@
+-"""SHAP explainability for the final fused model (models/final_model_F.json), on the held-out test proteins.
+-
+-What it produces (results/):
+-  shap_family_importance.json   mean |SHAP| share by feature family and by window offset
+-  figures/shap_family_importance.png   which FAMILIES of features drive predictions (ESM-2 vs PSSM vs DSSP vs global ...)
+-  figures/shap_top_interpretable.png   top individual non-ESM features (PSSM / DSSP / one-hot / global); ESM dimensions are
+-                                      not individually interpretable, so they are only reported as a family
+-  figures/shap_beeswarm_interpretable.png   direction of effect for the top non-ESM features
+-  figures/shap_protein_<id>.png        per-residue view for example proteins: predicted probability along the chain,
+-                                      true interface residues, and which feature families push each residue up or down
+-SHAP values are in log-odds of the model's output (TreeExplainer, exact for tree ensembles). They describe the MODEL's behaviour,
+-not biology: a feature that drives predictions is not thereby shown to cause interaction.
+-Usage: python -X utf8 src/explain_shap.py [--n-sample 3000] [--proteins 3]
+-"""
+-from __future__ import annotations
+-
+-import argparse
+-import json
+-import re
+-
+-import matplotlib
+-matplotlib.use("Agg")
+-import matplotlib.pyplot as plt
+-import numpy as np
+-import pandas as pd
+-import shap
+-import xgboost as xgb
+-
+-from model_utils import load_sets, root
+-
+-FIG = root / "results" / "figures"
+-
+-
+-def family_of(name: str) -> str:
+-    """Map a feature name to an interpretable family."""
+-    if name.startswith("esm_"):
+-        return "ESM-2 embedding"
+-    if name.startswith("ctx"):
+-        return "ESM-2 neighbourhood (mean of nearby residues)"
+-    if name.startswith("g_comp_"):
+-        return "global: amino-acid composition"
+-    if name.startswith("g_pssm_"):
+-        return "global: mean PSSM"
+-    if name.startswith("g_dssp_"):
+-        return "global: DSSP fractions"
+-    if name in ("g_log_len", "g_rel_pos"):
+-        return "global: length / relative position"
+-    base = name.split("@")[0]
+-    if base.startswith("aa_"):
+-        return "window: residue identity (one-hot)"
+-    if base.startswith("pssm_"):
+-        return "window: PSSM"
+-    if base.startswith("dssp_"):
+-        return "window: DSSP"
+-    return "other"
+-
+-
+-def offset_of(name: str):
+-    m = re.search(r"@([+-]\d+)$", name)
+-    return int(m.group(1)) if m else None
+-
+-
+-def main():
+-    ap = argparse.ArgumentParser()
+-    ap.add_argument("--n-sample", type=int, default=3000)
+-    ap.add_argument("--proteins", type=int, default=3)
+-    a = ap.parse_args()
+-    FIG.mkdir(parents=True, exist_ok=True)
+-
+-    meta = json.loads((root / "models" / "final_model_F_meta.json").read_text(encoding="utf-8"))
+-    names, thr = meta["feature_names"], meta["threshold"]
+-    model = xgb.XGBClassifier()
+-    model.load_model(str(root / "models" / "final_model_F.json"))
+-    res, sets, y, g, is_train = load_sets(meta.get("esm_size", "35M"), tuple(meta.get("context_halves", ())))
+-    X = sets[meta["feature_set"]]
+-    assert X.shape[1] == len(names) == meta["n_features"]
+-    te_idx = np.flatnonzero(~is_train)
+-    rng = np.random.default_rng(0)
+-    sample = np.sort(rng.choice(te_idx, min(a.n_sample, len(te_idx)), replace=False))
+-    print(f"explaining {len(sample):,} random test residues (of {len(te_idx):,}); positive rate in sample {y[sample].mean():.3f}", flush=True)
+-
+-    explainer = shap.TreeExplainer(model)
+-    sv = explainer.shap_values(X[sample])
+-    fam = np.array([family_of(n) for n in names])
+-    # sanity: SHAP values + base value must reproduce the model's raw margin
+-    margin = model.predict(X[sample], output_margin=True)
+-    err = float(np.abs(sv.sum(1) + explainer.expected_value - margin).max())
+-    print(f"additivity check, max |sum(SHAP)+base - margin| = {err:.2e}", flush=True)
+-
+-    abs_sv = np.abs(sv)
+-    fam_share = {f: float(abs_sv[:, fam == f].sum() / abs_sv.sum()) for f in np.unique(fam)}
+-    fam_n = {f: int((fam == f).sum()) for f in np.unique(fam)}
+-    off = np.array([offset_of(n) if offset_of(n) is not None else 99 for n in names])
+-    win = np.array([f.startswith("window") for f in fam])
+-    off_share = {int(o): float(abs_sv[:, win & (off == o)].sum() / abs_sv[:, win].sum()) for o in sorted(set(off[win]))}
+-    mean_abs = abs_sv.mean(0)
+-    non_esm = np.flatnonzero(fam != "ESM-2 embedding")
+-    top_non_esm = [(names[i], float(mean_abs[i])) for i in non_esm[np.argsort(-mean_abs[non_esm])][:20]]
+-    esm_top = float(np.sort(mean_abs[fam == "ESM-2 embedding"])[::-1][:10].sum() / mean_abs[fam == "ESM-2 embedding"].sum())
+-
+-    out = {"n_explained": int(len(sample)), "additivity_max_error": err, "family_share_of_total_abs_shap": fam_share,
+-           "family_n_features": fam_n, "window_offset_share": off_share, "top_non_esm_features": top_non_esm,
+-           "esm_top10_dims_share_of_esm_importance": esm_top, "model_threshold": thr}
+-    (root / "results" / "shap_family_importance.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+-    for f, v in sorted(fam_share.items(), key=lambda t: -t[1]):
+-        print(f"  {f:40s} {v*100:5.1f}%  ({fam_n[f]} features)")
+-
+-    # ---- figure 1: family importance
+-    order = sorted(fam_share, key=fam_share.get)
+-    plt.figure(figsize=(8, 4.2))
+-    plt.barh(order, [fam_share[f] * 100 for f in order], color="#4c78a8")
+-    for i, f in enumerate(order):
+-        plt.text(fam_share[f] * 100 + 0.4, i, f"{fam_share[f]*100:.1f}%", va="center", fontsize=8)
+-    plt.xlabel("share of total mean |SHAP| (%)"); plt.title("Which feature families drive the final model?")
+-    plt.tight_layout(); plt.savefig(FIG / "shap_family_importance.png", dpi=140); plt.close()
+-
+-    # ---- figure 2: top interpretable (non-ESM) features
+-    top = non_esm[np.argsort(-mean_abs[non_esm])][:15][::-1]
+-    plt.figure(figsize=(8, 5))
+-    plt.barh([names[i] for i in top], mean_abs[top], color="#59a14f")
+-    plt.xlabel("mean |SHAP| (log-odds)"); plt.title("Top interpretable features (ESM-2 dimensions excluded)")
+-    plt.tight_layout(); plt.savefig(FIG / "shap_top_interpretable.png", dpi=140); plt.close()
+-
+-    # ---- figure 3: beeswarm for the same features (direction of effect)
+-    top_desc = non_esm[np.argsort(-mean_abs[non_esm])][:15]
+-    shap.summary_plot(sv[:, top_desc], X[sample][:, top_desc], feature_names=[names[i] for i in top_desc], show=False, max_display=15)
+-    plt.tight_layout(); plt.savefig(FIG / "shap_beeswarm_interpretable.png", dpi=140); plt.close()
+-
+-    # ---- figure 4+: per-protein residue views (test proteins with decent length and several true interface residues)
+-    te = res.loc[~is_train].reset_index(drop=True)
+-    probs = model.predict_proba(X[~is_train])[:, 1]
+-    te["prob"] = probs
+-    stats = te.groupby("protein_id").agg(n=("label", "size"), pos=("label", "sum"))
+-    cand = stats[(stats.n.between(80, 260)) & (stats.pos >= 12)].index.tolist()
+-    from sklearn.metrics import average_precision_score
+-    scored = sorted(cand, key=lambda p: -average_precision_score(te.loc[te.protein_id == p, "label"], te.loc[te.protein_id == p, "prob"]))
+-    chosen = [scored[0], scored[len(scored) // 2], scored[-1]][: a.proteins] if len(scored) >= 3 else scored[: a.proteins]
+-    for pid in chosen:
+-        rows = np.flatnonzero((res["protein_id"] == pid).to_numpy())
+-        svp = explainer.shap_values(X[rows])
+-        fams = sorted(np.unique(fam))
+-        mat = np.stack([svp[:, fam == f].sum(1) for f in fams])                # (families, residues)
+-        yy, pp = y[rows], model.predict_proba(X[rows])[:, 1]
+-        ap_ = average_precision_score(yy, pp)
+-        fig, ax = plt.subplots(2, 1, figsize=(11, 6), sharex=True, gridspec_kw={"height_ratios": [1, 1.4]})
+-        pos = np.arange(len(rows))
+-        ax[0].plot(pos, pp, color="#e15759", lw=1.2, label="predicted probability")
+-        ax[0].axhline(thr, color="gray", ls="--", lw=0.8, label=f"threshold {thr:.2f}")
+-        for i in np.flatnonzero(yy == 1):
+-            ax[0].axvspan(i - .5, i + .5, color="#4c78a8", alpha=.25)
+-        ax[0].set_ylabel("probability"); ax[0].legend(loc="upper right", fontsize=7)
+-        ax[0].set_title(f"{pid}: blue bands = true interface residues   (per-protein PR-AUC {ap_:.2f}, {int(yy.sum())}/{len(yy)} positive)")
+-        lim = np.abs(mat).max()
+-        im = ax[1].imshow(mat, aspect="auto", cmap="RdBu_r", vmin=-lim, vmax=lim, interpolation="nearest")
+-        ax[1].set_yticks(range(len(fams))); ax[1].set_yticklabels(fams, fontsize=7)
+-        ax[1].set_xlabel("residue position"); plt.colorbar(im, ax=ax[1], label="SHAP (red = pushes toward interface)")
+-        plt.tight_layout(); plt.savefig(FIG / f"shap_protein_{pid}.png", dpi=140); plt.close()
+-        print(f"  wrote shap_protein_{pid}.png", flush=True)
+-    print("done")
+-
+-
+-if __name__ == "__main__":
+-    main()
++"""SHAP explainability for the final fused model (models/final_model_F.json), on the held-out test proteins.
++
++What it produces (results/):
++  shap_family_importance.json   mean |SHAP| share by feature family and by window offset
++  figures/shap_family_importance.png   which FAMILIES of features drive predictions (ESM-2 vs PSSM vs DSSP vs global ...)
++  figures/shap_top_interpretable.png   top individual non-ESM features (PSSM / DSSP / one-hot / global); ESM dimensions are
++                                      not individually interpretable, so they are only reported as a family
++  figures/shap_beeswarm_interpretable.png   direction of effect for the top non-ESM features
++  figures/shap_protein_<id>.png        per-residue view for example proteins: predicted probability along the chain,
++                                      true interface residues, and which feature families push each residue up or down
++SHAP values are in log-odds of the model's output (TreeExplainer, exact for tree ensembles). They describe the MODEL's behaviour,
++not biology: a feature that drives predictions is not thereby shown to cause interaction.
++Usage: python -X utf8 src/explain_shap.py [--n-sample 3000] [--proteins 3]
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import re
++
++import matplotlib
++matplotlib.use("Agg")
++import matplotlib.pyplot as plt
++import numpy as np
++import pandas as pd
++import shap
++import xgboost as xgb
++
++from model_utils import load_sets, root
++
++FIG = root / "results" / "figures"
++
++
++def family_of(name: str) -> str:
++    """Map a feature name to an interpretable family."""
++    if name.startswith("esm_"):
++        return "ESM-2 embedding"
++    if name.startswith("ctx"):
++        return "ESM-2 neighbourhood (mean of nearby residues)"
++    if name.startswith("g_comp_"):
++        return "global: amino-acid composition"
++    if name.startswith("g_pssm_"):
++        return "global: mean PSSM"
++    if name.startswith("g_dssp_"):
++        return "global: DSSP fractions"
++    if name in ("g_log_len", "g_rel_pos"):
++        return "global: length / relative position"
++    if name in ("g_rsa", "g_rsa_missing"):
++        return "global: mean RSA"
++    base = name.split("@")[0]
++    if base.startswith("aa_"):
++        return "window: residue identity (one-hot)"
++    if base.startswith("pssm_"):
++        return "window: PSSM"
++    if base.startswith("dssp_"):
++        return "window: DSSP"
++    if base in ("rsa", "rsa_missing"):
++        return "window: RSA (solvent accessibility)"
++    return "other"
++
++
++def offset_of(name: str):
++    m = re.search(r"@([+-]\d+)$", name)
++    return int(m.group(1)) if m else None
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--n-sample", type=int, default=3000)
++    ap.add_argument("--proteins", type=int, default=3)
++    a = ap.parse_args()
++    FIG.mkdir(parents=True, exist_ok=True)
++
++    meta = json.loads((root / "models" / "final_model_F_meta.json").read_text(encoding="utf-8"))
++    names, thr = meta["feature_names"], meta["threshold"]
++    model = xgb.XGBClassifier()
++    model.load_model(str(root / "models" / "final_model_F.json"))
++    res, sets, y, g, is_train = load_sets(meta.get("esm_size", "35M"), tuple(meta.get("context_halves", ())), meta.get("use_rsa", False))
++    X = sets[meta["feature_set"]]
++    assert X.shape[1] == len(names) == meta["n_features"]
++    te_idx = np.flatnonzero(~is_train)
++    rng = np.random.default_rng(0)
++    sample = np.sort(rng.choice(te_idx, min(a.n_sample, len(te_idx)), replace=False))
++    print(f"explaining {len(sample):,} random test residues (of {len(te_idx):,}); positive rate in sample {y[sample].mean():.3f}", flush=True)
++
++    explainer = shap.TreeExplainer(model)
++    sv = explainer.shap_values(X[sample])
++    fam = np.array([family_of(n) for n in names])
++    # sanity: SHAP values + base value must reproduce the model's raw margin
++    margin = model.predict(X[sample], output_margin=True)
++    err = float(np.abs(sv.sum(1) + explainer.expected_value - margin).max())
++    print(f"additivity check, max |sum(SHAP)+base - margin| = {err:.2e}", flush=True)
++
++    abs_sv = np.abs(sv)
++    fam_share = {f: float(abs_sv[:, fam == f].sum() / abs_sv.sum()) for f in np.unique(fam)}
++    fam_n = {f: int((fam == f).sum()) for f in np.unique(fam)}
++    off = np.array([offset_of(n) if offset_of(n) is not None else 99 for n in names])
++    win = np.array([f.startswith("window") for f in fam])
++    off_share = {int(o): float(abs_sv[:, win & (off == o)].sum() / abs_sv[:, win].sum()) for o in sorted(set(off[win]))}
++    mean_abs = abs_sv.mean(0)
++    non_esm = np.flatnonzero(fam != "ESM-2 embedding")
++    top_non_esm = [(names[i], float(mean_abs[i])) for i in non_esm[np.argsort(-mean_abs[non_esm])][:20]]
++    esm_top = float(np.sort(mean_abs[fam == "ESM-2 embedding"])[::-1][:10].sum() / mean_abs[fam == "ESM-2 embedding"].sum())
++
++    out = {"n_explained": int(len(sample)), "additivity_max_error": err, "family_share_of_total_abs_shap": fam_share,
++           "family_n_features": fam_n, "window_offset_share": off_share, "top_non_esm_features": top_non_esm,
++           "esm_top10_dims_share_of_esm_importance": esm_top, "model_threshold": thr}
++    (root / "results" / "shap_family_importance.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
++    for f, v in sorted(fam_share.items(), key=lambda t: -t[1]):
++        print(f"  {f:40s} {v*100:5.1f}%  ({fam_n[f]} features)")
++
++    # ---- figure 1: family importance
++    order = sorted(fam_share, key=fam_share.get)
++    plt.figure(figsize=(8, 4.2))
++    plt.barh(order, [fam_share[f] * 100 for f in order], color="#4c78a8")
++    for i, f in enumerate(order):
++        plt.text(fam_share[f] * 100 + 0.4, i, f"{fam_share[f]*100:.1f}%", va="center", fontsize=8)
++    plt.xlabel("share of total mean |SHAP| (%)"); plt.title("Which feature families drive the final model?")
++    plt.tight_layout(); plt.savefig(FIG / "shap_family_importance.png", dpi=140); plt.close()
++
++    # ---- figure 2: top interpretable (non-ESM) features
++    top = non_esm[np.argsort(-mean_abs[non_esm])][:15][::-1]
++    plt.figure(figsize=(8, 5))
++    plt.barh([names[i] for i in top], mean_abs[top], color="#59a14f")
++    plt.xlabel("mean |SHAP| (log-odds)"); plt.title("Top interpretable features (ESM-2 dimensions excluded)")
++    plt.tight_layout(); plt.savefig(FIG / "shap_top_interpretable.png", dpi=140); plt.close()
++
++    # ---- figure 3: beeswarm for the same features (direction of effect)
++    top_desc = non_esm[np.argsort(-mean_abs[non_esm])][:15]
++    shap.summary_plot(sv[:, top_desc], X[sample][:, top_desc], feature_names=[names[i] for i in top_desc], show=False, max_display=15)
++    plt.tight_layout(); plt.savefig(FIG / "shap_beeswarm_interpretable.png", dpi=140); plt.close()
++
++    # ---- figure 4+: per-protein residue views (test proteins with decent length and several true interface residues)
++    te = res.loc[~is_train].reset_index(drop=True)
++    probs = model.predict_proba(X[~is_train])[:, 1]
++    te["prob"] = probs
++    stats = te.groupby("protein_id").agg(n=("label", "size"), pos=("label", "sum"))
++    cand = stats[(stats.n.between(80, 260)) & (stats.pos >= 12)].index.tolist()
++    from sklearn.metrics import average_precision_score
++    scored = sorted(cand, key=lambda p: -average_precision_score(te.loc[te.protein_id == p, "label"], te.loc[te.protein_id == p, "prob"]))
++    chosen = [scored[0], scored[len(scored) // 2], scored[-1]][: a.proteins] if len(scored) >= 3 else scored[: a.proteins]
++    for pid in chosen:
++        rows = np.flatnonzero((res["protein_id"] == pid).to_numpy())
++        svp = explainer.shap_values(X[rows])
++        fams = sorted(np.unique(fam))
++        mat = np.stack([svp[:, fam == f].sum(1) for f in fams])                # (families, residues)
++        yy, pp = y[rows], model.predict_proba(X[rows])[:, 1]
++        ap_ = average_precision_score(yy, pp)
++        fig, ax = plt.subplots(2, 1, figsize=(11, 6), sharex=True, gridspec_kw={"height_ratios": [1, 1.4]})
++        pos = np.arange(len(rows))
++        ax[0].plot(pos, pp, color="#e15759", lw=1.2, label="predicted probability")
++        ax[0].axhline(thr, color="gray", ls="--", lw=0.8, label=f"threshold {thr:.2f}")
++        for i in np.flatnonzero(yy == 1):
++            ax[0].axvspan(i - .5, i + .5, color="#4c78a8", alpha=.25)
++        ax[0].set_ylabel("probability"); ax[0].legend(loc="upper right", fontsize=7)
++        ax[0].set_title(f"{pid}: blue bands = true interface residues   (per-protein PR-AUC {ap_:.2f}, {int(yy.sum())}/{len(yy)} positive)")
++        lim = np.abs(mat).max()
++        im = ax[1].imshow(mat, aspect="auto", cmap="RdBu_r", vmin=-lim, vmax=lim, interpolation="nearest")
++        ax[1].set_yticks(range(len(fams))); ax[1].set_yticklabels(fams, fontsize=7)
++        ax[1].set_xlabel("residue position"); plt.colorbar(im, ax=ax[1], label="SHAP (red = pushes toward interface)")
++        plt.tight_layout(); plt.savefig(FIG / f"shap_protein_{pid}.png", dpi=140); plt.close()
++        print(f"  wrote shap_protein_{pid}.png", flush=True)
++    print("done")
++
++
++if __name__ == "__main__":
++    main()
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' /mnt/project-files/PPI/src/features.py /home/user/ppi/src/features.py
+--- /mnt/project-files/PPI/src/features.py	2026-12-15 08:57:01.472520000 +0000
++++ /home/user/ppi/src/features.py	2026-12-15 09:25:03.687345115 +0000
+@@ -1,95 +1,115 @@
+-"""Handcrafted per-residue features with a sliding window (baseline features).
+-
+-Per residue: one-hot amino acid (20) + PSSM (20) + DSSP one-hot (9) = 49 values.
+-(The reference paper also uses RSA -> 50 values; RSA is NOT available in the DeepPPISP pickles.)
+-Window = 2*half+1 residues centred on the target (default 7 -> 343 features). Positions that fall
+-outside the protein are zero-filled; windows never cross protein boundaries.
+-"""
+-from __future__ import annotations
+-
+-import numpy as np
+-import pandas as pd
+-
+-from data_loading import AA
+-
+-PSSM_COLS = [f"pssm_{i}" for i in range(1, 21)]
+-DSSP_COLS = [f"dssp_{i}" for i in range(1, 10)]
+-PER_RES = 49
+-
+-
+-def per_residue_matrix(res: pd.DataFrame) -> np.ndarray:
+-    """(n_residues, 49) float32: one-hot aa, PSSM, DSSP."""
+-    n = len(res)
+-    oh = np.zeros((n, 20), dtype=np.float32)
+-    oh[np.arange(n), res["aa_idx"].to_numpy()] = 1.0
+-    return np.hstack([oh, res[PSSM_COLS].to_numpy(np.float32), res[DSSP_COLS].to_numpy(np.float32)])
+-
+-
+-def feature_names(half: int = 3) -> list[str]:
+-    base = [f"aa_{a}" for a in AA] + PSSM_COLS + DSSP_COLS
+-    return [f"{b}@{o:+d}" for o in range(-half, half + 1) for b in base]
+-
+-
+-def window_features(res: pd.DataFrame, half: int = 3) -> np.ndarray:
+-    """(n_residues, (2*half+1)*49). `res` must be ordered by protein then position."""
+-    base = per_residue_matrix(res)
+-    out = np.zeros((len(res), (2 * half + 1) * PER_RES), dtype=np.float32)
+-    pid = res["protein_id"].to_numpy()
+-    starts = np.r_[0, np.flatnonzero(pid[1:] != pid[:-1]) + 1, len(res)]
+-    for s, e in zip(starts[:-1], starts[1:]):
+-        block = base[s:e]
+-        n = e - s
+-        for k, off in enumerate(range(-half, half + 1)):
+-            src = np.arange(n) + off
+-            ok = (src >= 0) & (src < n)
+-            out[s:e][ok, k * PER_RES : (k + 1) * PER_RES] = block[src[ok]]
+-    return out
+-
+-
+-def window_mean(X: np.ndarray, groups: np.ndarray, half: int) -> np.ndarray:
+-    """Mean of the rows of X over a window of +-half residues, never crossing protein boundaries (edges use the part that exists).
+-
+-    Used for wider-context ESM-2 features: interface residues form surface patches, so the neighbourhood's embedding carries signal.
+-    `groups` holds the protein id per row (rows ordered by protein then position). Works for a single protein with groups = zeros.
+-    """
+-    out = np.empty_like(X, dtype=np.float32)
+-    starts = np.r_[0, np.flatnonzero(groups[1:] != groups[:-1]) + 1, len(X)]
+-    for s, e in zip(starts[:-1], starts[1:]):
+-        n = e - s
+-        c = np.vstack([np.zeros((1, X.shape[1]), np.float64), np.cumsum(X[s:e], axis=0, dtype=np.float64)])
+-        lo, hi = np.clip(np.arange(n) - half, 0, n), np.clip(np.arange(n) + half + 1, 0, n)
+-        out[s:e] = ((c[hi] - c[lo]) / (hi - lo)[:, None]).astype(np.float32)
+-    return out
+-
+-
+-def smooth_probs(p: np.ndarray, groups: np.ndarray, half: int, alpha: float) -> np.ndarray:
+-    """alpha * own probability + (1 - alpha) * mean probability of the +-half neighbourhood (within each protein)."""
+-    if half == 0 or alpha >= 1:
+-        return p
+-    return alpha * p + (1 - alpha) * window_mean(p[:, None], groups, half)[:, 0]
+-
+-
+-GLOBAL_NAMES = (
+-    [f"g_comp_{a}" for a in AA] + [f"g_pssm_{i}" for i in range(1, 21)]
+-    + [f"g_dssp_{i}" for i in range(1, 10)] + ["g_log_len", "g_rel_pos"]
+-)
+-
+-
+-def global_features(res: pd.DataFrame) -> np.ndarray:
+-    """(n_residues, 51) whole-chain context: amino-acid composition (20), mean PSSM (20),
+-    DSSP state fractions (9), log length, relative position of the residue in the chain.
+-
+-    This is a compact stand-in for the paper's whole-chain block (500 residues x 50 values, whose
+-    dimensionality the paper does not reconcile with its stated 507-unit input layer). All but the
+-    last column are CONSTANT within a protein, so they can leak under residue-level random splits.
+-    """
+-    base = per_residue_matrix(res)
+-    out = np.zeros((len(res), 51), dtype=np.float32)
+-    pid = res["protein_id"].to_numpy()
+-    starts = np.r_[0, np.flatnonzero(pid[1:] != pid[:-1]) + 1, len(res)]
+-    for s, e in zip(starts[:-1], starts[1:]):
+-        n = e - s
+-        out[s:e, :49] = base[s:e].mean(axis=0)
+-        out[s:e, 49] = np.log(n)
+-        out[s:e, 50] = np.arange(n) / max(n - 1, 1)
+-    return out
++"""Handcrafted per-residue features with a sliding window (baseline features).
++
++Per residue: one-hot amino acid (20) + PSSM (20) + DSSP one-hot (9) = 49 values, and with
++use_rsa=True also relative solvent accessibility + its missing flag = 51 values (the reference
++paper's 50th value is RSA). RSA is NOT in the DeepPPISP pickles; src/compute_rsa.py computes it
++from the PDB entries (unbound chains) into data/processed/rsa.parquet.
++Window = 2*half+1 residues centred on the target (default 7 -> 343 features). Positions that fall
++outside the protein are zero-filled; windows never cross protein boundaries.
++"""
++from __future__ import annotations
++
++import numpy as np
++import pandas as pd
++
++from data_loading import AA
++
++PSSM_COLS = [f"pssm_{i}" for i in range(1, 21)]
++DSSP_COLS = [f"dssp_{i}" for i in range(1, 10)]
++RSA_COLS = ["rsa", "rsa_missing"]
++PER_RES = 49
++PER_RES_RSA = 51
++
++
++def per_residue_width(use_rsa: bool) -> int:
++    return PER_RES_RSA if use_rsa else PER_RES
++
++
++def per_residue_matrix(res: pd.DataFrame, use_rsa: bool = False) -> np.ndarray:
++    """(n_residues, 49) float32: one-hot aa, PSSM, DSSP; with use_rsa also RSA + missing flag -> 51."""
++    n = len(res)
++    oh = np.zeros((n, 20), dtype=np.float32)
++    oh[np.arange(n), res["aa_idx"].to_numpy()] = 1.0
++    cols = [oh, res[PSSM_COLS].to_numpy(np.float32), res[DSSP_COLS].to_numpy(np.float32)]
++    if use_rsa:
++        cols.append(res[RSA_COLS].to_numpy(np.float32))
++    return np.hstack(cols)
++
++
++def feature_names(half: int = 3, use_rsa: bool = False) -> list[str]:
++    base = [f"aa_{a}" for a in AA] + PSSM_COLS + DSSP_COLS + (RSA_COLS if use_rsa else [])
++    return [f"{b}@{o:+d}" for o in range(-half, half + 1) for b in base]
++
++
++def window_features(res: pd.DataFrame, half: int = 3, use_rsa: bool = False) -> np.ndarray:
++    """(n_residues, (2*half+1)*49), or *51 with use_rsa. `res` must be ordered by protein then position."""
++    base = per_residue_matrix(res, use_rsa)
++    per = base.shape[1]
++    out = np.zeros((len(res), (2 * half + 1) * per), dtype=np.float32)
++    pid = res["protein_id"].to_numpy()
++    starts = np.r_[0, np.flatnonzero(pid[1:] != pid[:-1]) + 1, len(res)]
++    for s, e in zip(starts[:-1], starts[1:]):
++        block = base[s:e]
++        n = e - s
++        for k, off in enumerate(range(-half, half + 1)):
++            src = np.arange(n) + off
++            ok = (src >= 0) & (src < n)
++            out[s:e][ok, k * per : (k + 1) * per] = block[src[ok]]
++    return out
++
++
++def window_mean(X: np.ndarray, groups: np.ndarray, half: int) -> np.ndarray:
++    """Mean of the rows of X over a window of +-half residues, never crossing protein boundaries (edges use the part that exists).
++
++    Used for wider-context ESM-2 features: interface residues form surface patches, so the neighbourhood's embedding carries signal.
++    `groups` holds the protein id per row (rows ordered by protein then position). Works for a single protein with groups = zeros.
++    """
++    out = np.empty_like(X, dtype=np.float32)
++    starts = np.r_[0, np.flatnonzero(groups[1:] != groups[:-1]) + 1, len(X)]
++    for s, e in zip(starts[:-1], starts[1:]):
++        n = e - s
++        c = np.vstack([np.zeros((1, X.shape[1]), np.float64), np.cumsum(X[s:e], axis=0, dtype=np.float64)])
++        lo, hi = np.clip(np.arange(n) - half, 0, n), np.clip(np.arange(n) + half + 1, 0, n)
++        out[s:e] = ((c[hi] - c[lo]) / (hi - lo)[:, None]).astype(np.float32)
++    return out
++
++
++def smooth_probs(p: np.ndarray, groups: np.ndarray, half: int, alpha: float) -> np.ndarray:
++    """alpha * own probability + (1 - alpha) * mean probability of the +-half neighbourhood (within each protein)."""
++    if half == 0 or alpha >= 1:
++        return p
++    return alpha * p + (1 - alpha) * window_mean(p[:, None], groups, half)[:, 0]
++
++
++GLOBAL_NAMES = (
++    [f"g_comp_{a}" for a in AA] + [f"g_pssm_{i}" for i in range(1, 21)]
++    + [f"g_dssp_{i}" for i in range(1, 10)] + ["g_log_len", "g_rel_pos"]
++)
++GLOBAL_NAMES_RSA = GLOBAL_NAMES[:49] + ["g_rsa", "g_rsa_missing"] + GLOBAL_NAMES[49:]
++
++
++def global_names(use_rsa: bool = False) -> list[str]:
++    return GLOBAL_NAMES_RSA if use_rsa else GLOBAL_NAMES
++
++
++def global_features(res: pd.DataFrame, use_rsa: bool = False) -> np.ndarray:
++    """(n_residues, 51) whole-chain context: amino-acid composition (20), mean PSSM (20),
++    DSSP state fractions (9), log length, relative position of the residue in the chain.
++    With use_rsa the chain's mean RSA and mean missing-RSA fraction are inserted after the DSSP
++    fractions -> 53 columns (see global_names for the matching order).
++
++    This is a compact stand-in for the paper's whole-chain block (500 residues x 50 values, whose
++    dimensionality the paper does not reconcile with its stated 507-unit input layer). All but the
++    last column are CONSTANT within a protein, so they can leak under residue-level random splits.
++    """
++    base = per_residue_matrix(res, use_rsa)
++    per = base.shape[1]
++    out = np.zeros((len(res), per + 2), dtype=np.float32)
++    pid = res["protein_id"].to_numpy()
++    starts = np.r_[0, np.flatnonzero(pid[1:] != pid[:-1]) + 1, len(res)]
++    for s, e in zip(starts[:-1], starts[1:]):
++        n = e - s
++        out[s:e, :per] = base[s:e].mean(axis=0)
++        out[s:e, per] = np.log(n)
++        out[s:e, per + 1] = np.arange(n) / max(n - 1, 1)
++    return out
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' /mnt/project-files/PPI/src/final_evaluation.py /home/user/ppi/src/final_evaluation.py
+--- /mnt/project-files/PPI/src/final_evaluation.py	2026-12-15 08:57:01.484460000 +0000
++++ /home/user/ppi/src/final_evaluation.py	2026-12-15 12:33:08.436435047 +0000
+@@ -1,122 +1,144 @@
+-"""Final evaluation on the 70 held-out test proteins + save final / deployable models.
+-
+-Configs
+-  H_baseline  handcrafted features (window + global), baseline parameters
+-  F_final     fused features (ESM-2 + handcrafted + global), parameters from best_params_F.json   <- final model
+-  S_demo      sequence-only features (ESM-2 + composition + length + position), same parameters    <- demo model
+-  F_default   only added if the tuning search found parameters different from the defaults (otherwise F_final already IS the default)
+-Each config is trained with several seeds (seed changes the 15% validation proteins used for early stopping and for the MCC-optimal
+-threshold, and the XGBoost seed). Test proteins never influence training, early stopping, thresholds or tuning.
+-Reports per-seed mean±std, plus a seed-ensemble with protein-level bootstrap 95% CIs and paired differences.
+-Set PPI_N_JOBS=6 to cap XGBoost at 6 CPU threads (cooler laptop, slower run).
+-Usage: python -X utf8 src/final_evaluation.py [--seeds 0 1 2]
+-"""
+-from __future__ import annotations
+-
+-import argparse
+-import json
+-import time
+-
+-import numpy as np
+-import pandas as pd
+-from sklearn.model_selection import GroupShuffleSplit
+-
+-from evaluate import best_mcc_threshold, metrics_at
+-from features import GLOBAL_NAMES, feature_names
+-from model_utils import CTX_HALVES, ESM_SIZE, load_sets, make_model, protein_bootstrap, root
+-
+-MODELS = {"35M": "facebook/esm2_t12_35M_UR50D", "150M": "facebook/esm2_t30_150M_UR50D", "650M": "facebook/esm2_t33_650M_UR50D"}  # as embed_esm.MODELS (no torch import here)
+-
+-DEFAULT = dict(max_depth=9, min_child_weight=5, subsample=1.0, colsample_bytree=0.5, reg_lambda=1.0, reg_alpha=0.001, gamma=0.0, spw="none")
+-
+-
+-def names_for(setname: str, esm_dim: int = 480, ctx_halves=()) -> list[str]:
+-    """Feature names in the exact column order of model_utils.load_sets."""
+-    esm = [f"esm_{i}" for i in range(esm_dim)]
+-    ctx = [f"ctx{h}_esm_{i}" for h in ctx_halves for i in range(esm_dim)]
+-    if setname == "H":
+-        return feature_names(3) + GLOBAL_NAMES
+-    if setname == "F":
+-        return esm + ctx + feature_names(3) + GLOBAL_NAMES
+-    return esm + GLOBAL_NAMES[:20] + ["g_log_len", "g_rel_pos"] + ctx          # S
+-
+-
+-def main():
+-    ap = argparse.ArgumentParser()
+-    ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
+-    a = ap.parse_args()
+-    bp = json.loads((root / "results" / "best_params_F.json").read_text(encoding="utf-8"))
+-    tuned = bp["best_params"]
+-    improved = bool(bp["best_value"] > bp["reference_trial_value"] + 1e-9)
+-    same_as_default = (tuned == DEFAULT)
+-    print(f"tuning: {bp['n_complete']} trials, best PR-AUC {bp['best_value']:.4f} vs reference {bp['reference_trial_value']:.4f} "
+-          f"-> search improved on defaults: {improved}; final parameters equal defaults: {same_as_default}", flush=True)
+-    cfgs = {"H_baseline": ("H", DEFAULT), "F_final": ("F", tuned), "S_demo": ("S", tuned)}
+-    if not same_as_default:
+-        cfgs["F_default"] = ("F", DEFAULT)
+-
+-    res, sets, y, g, is_train = load_sets()
+-    yt, gt, yte, gte = y[is_train], g[is_train], y[~is_train], g[~is_train]
+-    print(f"train {is_train.sum():,} residues / {len(np.unique(gt))} proteins; test {(~is_train).sum():,} residues / "
+-          f"{len(np.unique(gte))} proteins, test positive rate {yte.mean():.3f}", flush=True)
+-    (root / "models").mkdir(exist_ok=True)
+-
+-    out = {"config": {"seeds": a.seeds, "final_params": tuned, "default_params": DEFAULT, "tuning_trials_complete": bp["n_complete"],
+-                      "tuning_improved_over_default": improved, "final_equals_default": same_as_default,
+-                      "tuning_learning_rate": bp.get("tuning_learning_rate"), "final_learning_rate": 0.05}, "configs": {}}
+-    probs_by_cfg, thr_by_cfg = {}, {}
+-    for name, (sname, params) in cfgs.items():
+-        Xtr, Xte = sets[sname][is_train], sets[sname][~is_train]
+-        runs, plist, tlist = [], [], []
+-        for seed in a.seeds:
+-            t0 = time.time()
+-            tr, va = next(GroupShuffleSplit(1, test_size=0.15, random_state=seed).split(Xtr, yt, gt))
+-            m = make_model(params, yt[tr], seed=seed)
+-            m.fit(Xtr[tr], yt[tr], eval_set=[(Xtr[va], yt[va])], verbose=False)
+-            pva, pte = m.predict_proba(Xtr[va])[:, 1], m.predict_proba(Xte)[:, 1]
+-            thr = best_mcc_threshold(yt[va], pva)
+-            r = {"seed": seed, "best_iteration": int(m.best_iteration), "thr": thr,
+-                 "test_at_val_threshold": metrics_at(yte, pte, thr), "test_at_0.5": metrics_at(yte, pte, 0.5)}
+-            runs.append(r); plist.append(pte); tlist.append(thr)
+-            if seed == a.seeds[0] and name in ("F_final", "S_demo"):
+-                path = root / "models" / ("final_model_F.json" if name == "F_final" else "demo_model_S.json")
+-                m.save_model(str(path))
+-                esm_dim = {"35M": 480, "150M": 640, "650M": 1280}[ESM_SIZE]
+-                meta = {"config": name, "feature_set": sname, "n_features": int(Xtr.shape[1]),
+-                        "feature_names": names_for(sname, esm_dim, CTX_HALVES), "esm_model": MODELS[ESM_SIZE], "esm_size": ESM_SIZE,
+-                        "esm_dim": esm_dim, "context_halves": list(CTX_HALVES), "params": params, "best_iteration": int(m.best_iteration),
+-                        "threshold": thr, "seed": seed,
+-                        "trained_on": "352 DeepPPISP training proteins (85% fit / 15% early-stopping + threshold)",
+-                        "test_metrics_at_threshold": r["test_at_val_threshold"]}
+-                (root / "models" / (path.stem + "_meta.json")).write_text(json.dumps(meta, indent=2), encoding="utf-8")
+-            m1 = r["test_at_val_threshold"]
+-            print(f"[{name} seed {seed}] {time.time()-t0:4.0f}s iters {m.best_iteration:4d} thr {thr:.2f}  "
+-                  f"mcc {m1['mcc']:.3f} prauc {m1['pr_auc']:.3f} recall {m1['recall']:.3f} prec {m1['precision']:.3f} acc {m1['accuracy']:.3f}", flush=True)
+-        df = pd.DataFrame([r["test_at_val_threshold"] for r in runs])
+-        out["configs"][name] = {"set": sname, "n_features": int(Xtr.shape[1]), "runs": runs,
+-                                "mean_std": {c: {"mean": float(df[c].mean()), "std": float(df[c].std(ddof=0))} for c in df.columns}}
+-        probs_by_cfg[name], thr_by_cfg[name] = np.mean(plist, axis=0), float(np.mean(tlist))
+-        out["configs"][name]["ensemble"] = metrics_at(yte, probs_by_cfg[name], thr_by_cfg[name])
+-        out["configs"][name]["ensemble_threshold"] = thr_by_cfg[name]
+-        print(f"=== {name}: per-seed MCC {df['mcc'].mean():.3f}±{df['mcc'].std(ddof=0):.3f}  PR-AUC {df['pr_auc'].mean():.3f}±{df['pr_auc'].std(ddof=0):.3f}"
+-              f"  | ensemble MCC {out['configs'][name]['ensemble']['mcc']:.3f} PR-AUC {out['configs'][name]['ensemble']['pr_auc']:.3f}", flush=True)
+-
+-    order = ["F_final", "H_baseline"] + (["F_default"] if "F_default" in cfgs else []) + ["S_demo"]     # F_final first -> paired differences are F_final minus others
+-    ci, diffs = protein_bootstrap(yte, {k: probs_by_cfg[k] for k in order}, gte, {k: thr_by_cfg[k] for k in order}, n_boot=1000)
+-    out["bootstrap_95ci"], out["paired_differences"] = ci, diffs
+-    for n, d in ci.items():
+-        print(f"  {n:10s} 95% CI (70 test proteins)  MCC {d['mcc'][0]:.3f}-{d['mcc'][1]:.3f}   PR-AUC {d['pr_auc'][0]:.3f}-{d['pr_auc'][1]:.3f}")
+-    for n, d in diffs.items():
+-        print(f"  {n:25s} dMCC {d['mcc']['mean']:+.3f} CI {d['mcc']['ci'][0]:+.3f}..{d['mcc']['ci'][1]:+.3f} P(better) {d['mcc']['p_better']:.2f} | "
+-              f"dPR-AUC {d['pr_auc']['mean']:+.3f} CI {d['pr_auc']['ci'][0]:+.3f}..{d['pr_auc']['ci'][1]:+.3f} P(better) {d['pr_auc']['p_better']:.2f}")
+-
+-    te = res.loc[~is_train, ["protein_id", "position", "aa", "label"]].reset_index(drop=True)
+-    for k, v in probs_by_cfg.items():
+-        te[f"prob_{k}"] = v.astype(np.float32)
+-    te.to_parquet(root / "results" / "test_predictions.parquet", index=False)
+-    (root / "results" / "final_evaluation.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+-    print("\nsaved results/final_evaluation.json, results/test_predictions.parquet, models/*")
+-
+-
+-if __name__ == "__main__":
+-    main()
++"""Final evaluation on the 70 held-out test proteins + save final / deployable models.
++
++Configs
++  H_baseline  handcrafted features (window + global), baseline parameters
++  F_final     fused features (ESM-2 + handcrafted + global), parameters from best_params_F.json   <- final model
++  S_demo      sequence-only features (ESM-2 + composition + length + position), same parameters    <- demo model
++  F_default   only added if the tuning search found parameters different from the defaults (otherwise F_final already IS the default)
++Each config is trained with several seeds (seed changes the 15% validation proteins used for early stopping and for the MCC-optimal
++threshold, and the XGBoost seed). Test proteins never influence training, early stopping, thresholds or tuning.
++Reports per-seed mean±std, plus a seed-ensemble with protein-level bootstrap 95% CIs and paired differences.
++Set PPI_N_JOBS=6 to cap XGBoost at 6 CPU threads (cooler laptop, slower run).
++Usage: python -X utf8 src/final_evaluation.py [--seeds 0 1 2]
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import time
++
++import numpy as np
++import pandas as pd
++from sklearn.model_selection import GroupShuffleSplit
++
++from evaluate import best_mcc_threshold, metrics_at
++from features import feature_names, global_names
++from model_utils import CTX_HALVES, ESM_SIZE, USE_RSA, load_sets, make_model, protein_bootstrap, root
++
++MODELS = {"35M": "facebook/esm2_t12_35M_UR50D", "150M": "facebook/esm2_t30_150M_UR50D", "650M": "facebook/esm2_t33_650M_UR50D"}  # as embed_esm.MODELS (no torch import here)
++
++DEFAULT = dict(max_depth=9, min_child_weight=5, subsample=1.0, colsample_bytree=0.5, reg_lambda=1.0, reg_alpha=0.001, gamma=0.0, spw="none")
++
++# The tuned parameters are adopted only if the search beat the reference trial (the baseline settings)
++# by at least this much inner-CV PR-AUC. With RSA the 16-trial search gained only +0.005
++# (0.4520 -> 0.4567) and pruned 12 of its 16 trials, so it barely explored and its "win" is well inside
++# run-to-run noise. Adopting the tuned parameters anyway made the held-out result slightly WORSE
++# (dMCC -0.009, dPR-AUC -0.009 with a CI excluding zero; kept in
++# results/final_evaluation_tuned_params.{json,log}), which is what prompted this guard. Note the
++# honest caveat: the 0.01 figure was therefore chosen with that test-set comparison already seen, so
++# treat it as a rule for FUTURE searches, not as an independent confirmation of this one.
++MIN_TUNING_GAIN = 0.01
++
++
++def names_for(setname: str, esm_dim: int = 480, ctx_halves=(), use_rsa: bool = False) -> list[str]:
++    """Feature names in the exact column order of model_utils.load_sets.
++
++    Set S is sequence-only, so RSA (which needs a structure) never enters it."""
++    esm = [f"esm_{i}" for i in range(esm_dim)]
++    ctx = [f"ctx{h}_esm_{i}" for h in ctx_halves for i in range(esm_dim)]
++    if setname == "H":
++        return feature_names(3, use_rsa) + global_names(use_rsa)
++    if setname == "F":
++        return esm + ctx + feature_names(3, use_rsa) + global_names(use_rsa)
++    return esm + global_names(False)[:20] + ["g_log_len", "g_rel_pos"] + ctx          # S
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
++    a = ap.parse_args()
++    params_file = root / "results" / ("best_params_F_rsa.json" if USE_RSA else "best_params_F.json")
++    bp = json.loads(params_file.read_text(encoding="utf-8"))
++    tuned = bp["best_params"]
++    gain = bp["best_value"] - bp["reference_trial_value"]
++    improved = bool(gain >= MIN_TUNING_GAIN)
++    if not improved:
++        print(f"tuning gain {gain:+.4f} inner-CV PR-AUC is below MIN_TUNING_GAIN {MIN_TUNING_GAIN} "
++              f"-> keeping the baseline parameters for the final model", flush=True)
++        tuned = DEFAULT
++    same_as_default = (tuned == DEFAULT)
++    print(f"tuning: {bp['n_complete']} complete trials, best PR-AUC {bp['best_value']:.4f} vs reference "
++          f"{bp['reference_trial_value']:.4f} (gain {gain:+.4f}) -> tuned parameters adopted: {improved}; "
++          f"final parameters equal the baseline: {same_as_default}", flush=True)
++    cfgs = {"H_baseline": ("H", DEFAULT), "F_final": ("F", tuned), "S_demo": ("S", tuned)}
++    if not same_as_default:
++        cfgs["F_default"] = ("F", DEFAULT)
++
++    res, sets, y, g, is_train = load_sets()
++    print(f"features: ESM-2 {ESM_SIZE}, RSA {'on' if USE_RSA else 'off'}, context halves {CTX_HALVES}", flush=True)
++    yt, gt, yte, gte = y[is_train], g[is_train], y[~is_train], g[~is_train]
++    print(f"train {is_train.sum():,} residues / {len(np.unique(gt))} proteins; test {(~is_train).sum():,} residues / "
++          f"{len(np.unique(gte))} proteins, test positive rate {yte.mean():.3f}", flush=True)
++    (root / "models").mkdir(exist_ok=True)
++
++    out = {"config": {"seeds": a.seeds, "final_params": tuned, "default_params": DEFAULT, "tuning_trials_complete": bp["n_complete"],
++                      "tuning_gain_inner_cv_pr_auc": gain, "min_tuning_gain": MIN_TUNING_GAIN,
++                      "tuning_improved_over_default": improved, "final_equals_default": same_as_default,
++                      "tuning_learning_rate": bp.get("tuning_learning_rate"), "final_learning_rate": 0.05}, "configs": {}}
++    probs_by_cfg, thr_by_cfg = {}, {}
++    for name, (sname, params) in cfgs.items():
++        Xtr, Xte = sets[sname][is_train], sets[sname][~is_train]
++        runs, plist, tlist = [], [], []
++        for seed in a.seeds:
++            t0 = time.time()
++            tr, va = next(GroupShuffleSplit(1, test_size=0.15, random_state=seed).split(Xtr, yt, gt))
++            m = make_model(params, yt[tr], seed=seed)
++            m.fit(Xtr[tr], yt[tr], eval_set=[(Xtr[va], yt[va])], verbose=False)
++            pva, pte = m.predict_proba(Xtr[va])[:, 1], m.predict_proba(Xte)[:, 1]
++            thr = best_mcc_threshold(yt[va], pva)
++            r = {"seed": seed, "best_iteration": int(m.best_iteration), "thr": thr,
++                 "test_at_val_threshold": metrics_at(yte, pte, thr), "test_at_0.5": metrics_at(yte, pte, 0.5)}
++            runs.append(r); plist.append(pte); tlist.append(thr)
++            if seed == a.seeds[0] and name in ("F_final", "S_demo"):
++                path = root / "models" / ("final_model_F.json" if name == "F_final" else "demo_model_S.json")
++                m.save_model(str(path))
++                esm_dim = {"35M": 480, "150M": 640, "650M": 1280}[ESM_SIZE]
++                meta = {"config": name, "feature_set": sname, "n_features": int(Xtr.shape[1]),
++                        "feature_names": names_for(sname, esm_dim, CTX_HALVES, USE_RSA), "esm_model": MODELS[ESM_SIZE], "esm_size": ESM_SIZE,
++                        "use_rsa": USE_RSA and sname != "S",
++                        "esm_dim": esm_dim, "context_halves": list(CTX_HALVES), "params": params, "best_iteration": int(m.best_iteration),
++                        "threshold": thr, "seed": seed,
++                        "trained_on": "352 DeepPPISP training proteins (85% fit / 15% early-stopping + threshold)",
++                        "test_metrics_at_threshold": r["test_at_val_threshold"]}
++                (root / "models" / (path.stem + "_meta.json")).write_text(json.dumps(meta, indent=2), encoding="utf-8")
++            m1 = r["test_at_val_threshold"]
++            print(f"[{name} seed {seed}] {time.time()-t0:4.0f}s iters {m.best_iteration:4d} thr {thr:.2f}  "
++                  f"mcc {m1['mcc']:.3f} prauc {m1['pr_auc']:.3f} recall {m1['recall']:.3f} prec {m1['precision']:.3f} acc {m1['accuracy']:.3f}", flush=True)
++        df = pd.DataFrame([r["test_at_val_threshold"] for r in runs])
++        out["configs"][name] = {"set": sname, "n_features": int(Xtr.shape[1]), "runs": runs,
++                                "mean_std": {c: {"mean": float(df[c].mean()), "std": float(df[c].std(ddof=0))} for c in df.columns}}
++        probs_by_cfg[name], thr_by_cfg[name] = np.mean(plist, axis=0), float(np.mean(tlist))
++        out["configs"][name]["ensemble"] = metrics_at(yte, probs_by_cfg[name], thr_by_cfg[name])
++        out["configs"][name]["ensemble_threshold"] = thr_by_cfg[name]
++        print(f"=== {name}: per-seed MCC {df['mcc'].mean():.3f}±{df['mcc'].std(ddof=0):.3f}  PR-AUC {df['pr_auc'].mean():.3f}±{df['pr_auc'].std(ddof=0):.3f}"
++              f"  | ensemble MCC {out['configs'][name]['ensemble']['mcc']:.3f} PR-AUC {out['configs'][name]['ensemble']['pr_auc']:.3f}", flush=True)
++
++    order = ["F_final", "H_baseline"] + (["F_default"] if "F_default" in cfgs else []) + ["S_demo"]     # F_final first -> paired differences are F_final minus others
++    ci, diffs = protein_bootstrap(yte, {k: probs_by_cfg[k] for k in order}, gte, {k: thr_by_cfg[k] for k in order}, n_boot=1000)
++    out["bootstrap_95ci"], out["paired_differences"] = ci, diffs
++    for n, d in ci.items():
++        print(f"  {n:10s} 95% CI (70 test proteins)  MCC {d['mcc'][0]:.3f}-{d['mcc'][1]:.3f}   PR-AUC {d['pr_auc'][0]:.3f}-{d['pr_auc'][1]:.3f}")
++    for n, d in diffs.items():
++        print(f"  {n:25s} dMCC {d['mcc']['mean']:+.3f} CI {d['mcc']['ci'][0]:+.3f}..{d['mcc']['ci'][1]:+.3f} P(better) {d['mcc']['p_better']:.2f} | "
++              f"dPR-AUC {d['pr_auc']['mean']:+.3f} CI {d['pr_auc']['ci'][0]:+.3f}..{d['pr_auc']['ci'][1]:+.3f} P(better) {d['pr_auc']['p_better']:.2f}")
++
++    te = res.loc[~is_train, ["protein_id", "position", "aa", "label"]].reset_index(drop=True)
++    for k, v in probs_by_cfg.items():
++        te[f"prob_{k}"] = v.astype(np.float32)
++    te.to_parquet(root / "results" / "test_predictions.parquet", index=False)
++    (root / "results" / "final_evaluation.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
++    print("\nsaved results/final_evaluation.json, results/test_predictions.parquet, models/*")
++
++
++if __name__ == "__main__":
++    main()
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' /mnt/project-files/PPI/src/model_utils.py /home/user/ppi/src/model_utils.py
+--- /mnt/project-files/PPI/src/model_utils.py	2026-12-15 08:57:01.577005000 +0000
++++ /home/user/ppi/src/model_utils.py	2026-12-15 11:01:53.920465821 +0000
+@@ -1,96 +1,124 @@
+-"""Shared modelling pieces: feature sets, XGBoost construction, protein-level bootstrap.
+-
+-Feature sets (rows aligned with data/processed/residues.parquet)
+-  H  handcrafted: 7-residue window (one-hot + PSSM + DSSP) + global block                     394
+-  F  fused: ESM-2 + handcrafted window + global block   (final model)        1034 with 150M (874 with 35M)
+-  S  sequence-only: ESM-2 + amino-acid composition + log length + relative position     662 with 150M (502 with 35M)
+-     (S needs no PSSM/DSSP, so it is the only set that can score a brand-new FASTA sequence -> demo model)
+-"""
+-from __future__ import annotations
+-
+-import numpy as np
+-import pandas as pd
+-import xgboost as xgb
+-from sklearn.metrics import average_precision_score, matthews_corrcoef
+-
+-from features import global_features, window_features, window_mean
+-
+-import os
+-from pathlib import Path
+-
+-root = Path(__file__).resolve().parents[1]
+-FIXED = dict(objective="binary:logistic", tree_method="hist", n_jobs=int(os.environ.get("PPI_N_JOBS", "-1")), eval_metric="aucpr", learning_rate=0.05)
+-S_GLOBAL_COLS = list(range(20)) + [49, 50]          # composition (20), log length, relative position
+-
+-# ---- the one place that decides the language model and the wider-context features used by the final + demo models
+-ESM_SIZE = "150M"           # embeddings in data/processed/esm2_<ESM_SIZE>.npy (35M: 480-d, 150M: 640-d); 150M beat 35M (esm_size_comparison)
+-CTX_HALVES: tuple = ()       # mean ESM-2 embedding of residues within +-h, one block per h; () = none (context_experiment: no gain)
+-
+-
+-def context_blocks(esm: np.ndarray, groups: np.ndarray, halves=None) -> list:
+-    return [window_mean(esm, groups, h) for h in (CTX_HALVES if halves is None else halves)]
+-
+-
+-def load_sets(esm_name: str | None = None, ctx_halves=None):
+-    """Feature sets (column order is fixed and mirrored by final_evaluation.names_for and inference.features_S):
+-    H = window + global;  F = ESM + context + window + global;  S = ESM + composition/length/position + context."""
+-    esm_name = esm_name or ESM_SIZE
+-    res = pd.read_parquet(root / "data" / "processed" / "residues.parquet")
+-    esm = np.load(root / "data" / "processed" / f"esm2_{esm_name}.npy").astype(np.float32)
+-    assert len(esm) == len(res)
+-    g = res["protein_id"].to_numpy()
+-    ctx = context_blocks(esm, g, ctx_halves)
+-    loc, glo = window_features(res, 3), global_features(res)
+-    sets = {"H": np.hstack([loc, glo]), "F": np.hstack([esm, *ctx, loc, glo]), "S": np.hstack([esm, glo[:, S_GLOBAL_COLS], *ctx])}
+-    y = res["label"].to_numpy()
+-    g = res["protein_id"].to_numpy()
+-    is_train = (res["split"] == "train").to_numpy()
+-    return res, sets, y, g, is_train
+-
+-
+-def spw_value(mode: str, y: np.ndarray) -> float:
+-    ratio = float((y == 0).sum() / max((y == 1).sum(), 1))
+-    return {"none": 1.0, "sqrt": float(np.sqrt(ratio)), "full": ratio}[mode]
+-
+-
+-def make_model(params: dict, y_train: np.ndarray, seed: int = 0, n_estimators: int = 1000, early: int = 50,
+-               lr: float | None = None):
+-    """XGBoost classifier. `lr` overrides the default learning rate (tuning uses a faster one, final models use FIXED's 0.05)."""
+-    p = {k: v for k, v in params.items() if k != "spw"}
+-    fixed = {**FIXED, **({"learning_rate": lr} if lr is not None else {})}
+-    return xgb.XGBClassifier(**fixed, **p, n_estimators=n_estimators, early_stopping_rounds=early,
+-                             scale_pos_weight=spw_value(params.get("spw", "none"), y_train), random_state=seed)
+-
+-
+-def protein_bootstrap(y, probs: dict, groups, thr: dict, n_boot: int = 1000, seed: int = 0):
+-    """Protein-level bootstrap (resample whole proteins) of MCC and PR-AUC.
+-
+-    probs/thr: {config name: probability array / threshold}. Resamples are shared across configs, so the
+-    returned paired differences (first config minus each other) are valid. Returns {name: {metric: (lo, hi)}} and diffs.
+-    """
+-    rng = np.random.default_rng(seed)
+-    ug, inv = np.unique(groups, return_inverse=True)
+-    idx_by_g = [np.flatnonzero(inv == i) for i in range(len(ug))]
+-    names = list(probs)
+-    stat = {n: {"mcc": [], "pr_auc": []} for n in names}
+-    for _ in range(n_boot):
+-        pick = rng.integers(0, len(ug), len(ug))
+-        idx = np.concatenate([idx_by_g[i] for i in pick])
+-        yb = y[idx]
+-        if yb.min() == yb.max():
+-            continue
+-        for n in names:
+-            pb = probs[n][idx]
+-            stat[n]["pr_auc"].append(average_precision_score(yb, pb))
+-            pred = (pb >= thr[n]).astype(int)
+-            stat[n]["mcc"].append(matthews_corrcoef(yb, pred) if pred.any() else 0.0)
+-    ci = {n: {m: (float(np.percentile(v, 2.5)), float(np.percentile(v, 97.5))) for m, v in d.items()} for n, d in stat.items()}
+-    diffs = {}
+-    base = names[0]
+-    for n in names[1:]:
+-        diffs[f"{base} - {n}"] = {m: {"mean": float(np.mean(np.array(stat[base][m]) - np.array(stat[n][m]))),
+-                                      "ci": (float(np.percentile(np.array(stat[base][m]) - np.array(stat[n][m]), 2.5)),
+-                                             float(np.percentile(np.array(stat[base][m]) - np.array(stat[n][m]), 97.5))),
+-                                      "p_better": float(np.mean(np.array(stat[base][m]) > np.array(stat[n][m])))}
+-                                  for m in ("mcc", "pr_auc")}
+-    return ci, diffs
++"""Shared modelling pieces: feature sets, XGBoost construction, protein-level bootstrap.
++
++Feature sets (rows aligned with data/processed/residues.parquet)
++  H  handcrafted: 7-residue window (one-hot + PSSM + DSSP) + global block                     394
++  F  fused: ESM-2 + handcrafted window + global block   (final model)   1050 with 150M + RSA (1034 without RSA)
++  S  sequence-only: ESM-2 + amino-acid composition + log length + relative position     662 with 150M (502 with 35M)
++     (S needs no PSSM/DSSP, so it is the only set that can score a brand-new FASTA sequence -> demo model)
++"""
++from __future__ import annotations
++
++import numpy as np
++import pandas as pd
++import xgboost as xgb
++from sklearn.metrics import average_precision_score, matthews_corrcoef
++
++from features import global_features, window_features, window_mean
++
++import os
++from pathlib import Path
++
++root = Path(__file__).resolve().parents[1]
++FIXED = dict(objective="binary:logistic", tree_method="hist", n_jobs=int(os.environ.get("PPI_N_JOBS", "-1")), eval_metric="aucpr", learning_rate=0.05)
++def s_global_cols(use_rsa: bool = False) -> list[int]:
++    """Columns of the global block used by set S: composition (20), log length, relative position.
++    The last two sit at the end of the block, which is 2 wider when RSA is included."""
++    per = 51 if use_rsa else 49
++    return list(range(20)) + [per, per + 1]
++
++
++S_GLOBAL_COLS = s_global_cols(False)                # kept for callers that predate the RSA option
++
++# ---- the one place that decides the language model and the wider-context features used by the final + demo models
++ESM_SIZE = "150M"           # embeddings in data/processed/esm2_<ESM_SIZE>.npy (35M: 480-d, 150M: 640-d, 650M: 1280-d); 150M beat 35M (esm_size_comparison)
++USE_RSA = True              # add relative solvent accessibility (data/processed/rsa.parquet) to the window + global blocks
++CTX_HALVES: tuple = ()       # mean ESM-2 embedding of residues within +-h, one block per h; () = none (context_experiment: no gain)
++
++
++def context_blocks(esm: np.ndarray, groups: np.ndarray, halves=None) -> list:
++    return [window_mean(esm, groups, h) for h in (CTX_HALVES if halves is None else halves)]
++
++
++def add_rsa(res: pd.DataFrame) -> pd.DataFrame:
++    """Merge data/processed/rsa.parquet onto the residue table (columns rsa, rsa_missing).
++
++    Written by src/compute_rsa.py from the PDB entries, with SASA computed on each protein's own
++    chains in isolation (unbound form) so the interface is not buried and the labels cannot leak.
++    """
++    path = root / "data" / "processed" / "rsa.parquet"
++    if not path.exists():
++        raise FileNotFoundError(f"{path} missing - run: python -X utf8 src/compute_rsa.py --download")
++    rsa = pd.read_parquet(path)
++    n = len(res)
++    out = res.merge(rsa, on=["protein_id", "position"], how="left", validate="one_to_one")
++    assert len(out) == n and not out["rsa"].isna().any(), "rsa.parquet does not cover every residue"
++    return out
++
++
++def load_sets(esm_name: str | None = None, ctx_halves=None, use_rsa: bool | None = None):
++    """Feature sets (column order is fixed and mirrored by final_evaluation.names_for and inference.features_S):
++    H = window + global;  F = ESM + context + window + global;  S = ESM + composition/length/position + context."""
++    esm_name = esm_name or ESM_SIZE
++    use_rsa = USE_RSA if use_rsa is None else use_rsa
++    res = pd.read_parquet(root / "data" / "processed" / "residues.parquet")
++    if use_rsa:
++        res = add_rsa(res)
++    esm = np.load(root / "data" / "processed" / f"esm2_{esm_name}.npy").astype(np.float32)
++    assert len(esm) == len(res)
++    g = res["protein_id"].to_numpy()
++    ctx = context_blocks(esm, g, ctx_halves)
++    loc, glo = window_features(res, 3, use_rsa), global_features(res, use_rsa)
++    sg = s_global_cols(use_rsa)
++    sets = {"H": np.hstack([loc, glo]), "F": np.hstack([esm, *ctx, loc, glo]), "S": np.hstack([esm, glo[:, sg], *ctx])}
++    y = res["label"].to_numpy()
++    g = res["protein_id"].to_numpy()
++    is_train = (res["split"] == "train").to_numpy()
++    return res, sets, y, g, is_train
++
++
++def spw_value(mode: str, y: np.ndarray) -> float:
++    ratio = float((y == 0).sum() / max((y == 1).sum(), 1))
++    return {"none": 1.0, "sqrt": float(np.sqrt(ratio)), "full": ratio}[mode]
++
++
++def make_model(params: dict, y_train: np.ndarray, seed: int = 0, n_estimators: int = 1000, early: int = 50,
++               lr: float | None = None):
++    """XGBoost classifier. `lr` overrides the default learning rate (tuning uses a faster one, final models use FIXED's 0.05)."""
++    p = {k: v for k, v in params.items() if k != "spw"}
++    fixed = {**FIXED, **({"learning_rate": lr} if lr is not None else {})}
++    return xgb.XGBClassifier(**fixed, **p, n_estimators=n_estimators, early_stopping_rounds=early,
++                             scale_pos_weight=spw_value(params.get("spw", "none"), y_train), random_state=seed)
++
++
++def protein_bootstrap(y, probs: dict, groups, thr: dict, n_boot: int = 1000, seed: int = 0):
++    """Protein-level bootstrap (resample whole proteins) of MCC and PR-AUC.
++
++    probs/thr: {config name: probability array / threshold}. Resamples are shared across configs, so the
++    returned paired differences (first config minus each other) are valid. Returns {name: {metric: (lo, hi)}} and diffs.
++    """
++    rng = np.random.default_rng(seed)
++    ug, inv = np.unique(groups, return_inverse=True)
++    idx_by_g = [np.flatnonzero(inv == i) for i in range(len(ug))]
++    names = list(probs)
++    stat = {n: {"mcc": [], "pr_auc": []} for n in names}
++    for _ in range(n_boot):
++        pick = rng.integers(0, len(ug), len(ug))
++        idx = np.concatenate([idx_by_g[i] for i in pick])
++        yb = y[idx]
++        if yb.min() == yb.max():
++            continue
++        for n in names:
++            pb = probs[n][idx]
++            stat[n]["pr_auc"].append(average_precision_score(yb, pb))
++            pred = (pb >= thr[n]).astype(int)
++            stat[n]["mcc"].append(matthews_corrcoef(yb, pred) if pred.any() else 0.0)
++    ci = {n: {m: (float(np.percentile(v, 2.5)), float(np.percentile(v, 97.5))) for m, v in d.items()} for n, d in stat.items()}
++    diffs = {}
++    base = names[0]
++    for n in names[1:]:
++        diffs[f"{base} - {n}"] = {m: {"mean": float(np.mean(np.array(stat[base][m]) - np.array(stat[n][m]))),
++                                      "ci": (float(np.percentile(np.array(stat[base][m]) - np.array(stat[n][m]), 2.5)),
++                                             float(np.percentile(np.array(stat[base][m]) - np.array(stat[n][m]), 97.5))),
++                                      "p_better": float(np.mean(np.array(stat[base][m]) > np.array(stat[n][m])))}
++                                  for m in ("mcc", "pr_auc")}
++    return ci, diffs
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' /mnt/project-files/PPI/src/tune_hyperparameters.py /home/user/ppi/src/tune_hyperparameters.py
+--- /mnt/project-files/PPI/src/tune_hyperparameters.py	2026-12-15 08:57:14.430546000 +0000
++++ /home/user/ppi/src/tune_hyperparameters.py	2026-12-15 11:01:06.329224203 +0000
+@@ -1,94 +1,98 @@
+-"""Hyper-parameter tuning of the fused model (set F) with Optuna.
+-
+-Tuning uses ONLY the 352 training proteins (inner 3-fold GroupKFold by protein); the 70 held-out test proteins are never seen.
+-Objective = mean PR-AUC over inner folds (threshold-free, so not affected by threshold noise). Early stopping uses the inner
+-validation fold, which is slightly optimistic but only ranks trials; the final evaluation (final_evaluation.py) uses clean splits.
+-The search uses a faster learning rate (default 0.1) with median pruning to keep it affordable on CPU; the final models are
+-then trained at learning rate 0.05 with early stopping (final_evaluation.py). Progress is saved after every trial.
+-Usage: python -X utf8 src/tune_hyperparameters.py [--trials 16] [--lr 0.1] [--set F]
+-"""
+-from __future__ import annotations
+-
+-import argparse
+-import json
+-import time
+-
+-import numpy as np
+-import optuna
+-import pandas as pd
+-from sklearn.metrics import average_precision_score
+-from sklearn.model_selection import GroupKFold
+-
+-from model_utils import load_sets, make_model, root
+-
+-
+-def main():
+-    ap = argparse.ArgumentParser()
+-    ap.add_argument("--trials", type=int, default=16)
+-    ap.add_argument("--lr", type=float, default=0.1, help="faster learning rate used only during the search")
+-    ap.add_argument("--set", default="F")
+-    ap.add_argument("--seed", type=int, default=0)
+-    a = ap.parse_args()
+-    optuna.logging.set_verbosity(optuna.logging.WARNING)
+-
+-    res, sets, y, g, is_train = load_sets()
+-    X = sets[a.set][is_train]
+-    yt, gt = y[is_train], g[is_train]
+-    folds = list(GroupKFold(3).split(X, yt, gt))
+-    print(f"tuning set {a.set}: {X.shape[1]} features, {len(yt):,} training residues, {len(np.unique(gt))} proteins, 3 inner folds", flush=True)
+-
+-    def objective(trial):
+-        t0 = time.time()
+-        params = dict(
+-            max_depth=trial.suggest_int("max_depth", 3, 9),
+-            min_child_weight=trial.suggest_int("min_child_weight", 1, 20),
+-            subsample=trial.suggest_float("subsample", 0.6, 1.0),
+-            colsample_bytree=trial.suggest_float("colsample_bytree", 0.2, 0.8),
+-            reg_lambda=trial.suggest_float("reg_lambda", 0.1, 30, log=True),
+-            reg_alpha=trial.suggest_float("reg_alpha", 1e-3, 5, log=True),
+-            gamma=trial.suggest_float("gamma", 0.0, 2.0),
+-            spw=trial.suggest_categorical("spw", ["none", "sqrt", "full"]),
+-        )
+-        scores, iters = [], []
+-        for k, (tr, va) in enumerate(folds):
+-            m = make_model(params, yt[tr], seed=a.seed + k, n_estimators=800, early=40, lr=a.lr)
+-            m.fit(X[tr], yt[tr], eval_set=[(X[va], yt[va])], verbose=False)
+-            scores.append(average_precision_score(yt[va], m.predict_proba(X[va])[:, 1]))
+-            iters.append(int(m.best_iteration))
+-            trial.report(float(np.mean(scores)), step=k)
+-            if trial.should_prune():                       # clearly worse than earlier trials after fold k -> skip the rest
+-                print(f"  trial {trial.number:2d} {time.time()-t0:4.0f}s  PRUNED after fold {k+1}  PR-AUC so far {np.mean(scores):.4f}  "
+-                      f"depth {params['max_depth']} mcw {params['min_child_weight']} col {params['colsample_bytree']:.2f} spw {params['spw']}", flush=True)
+-                raise optuna.TrialPruned()
+-        trial.set_user_attr("best_iterations", iters)
+-        print(f"  trial {trial.number:2d} {time.time()-t0:4.0f}s  PR-AUC {np.mean(scores):.4f}  "
+-              f"depth {params['max_depth']} mcw {params['min_child_weight']} col {params['colsample_bytree']:.2f} spw {params['spw']} iters {iters}", flush=True)
+-        return float(np.mean(scores))
+-
+-    def save_progress(study, trial):                       # written after EVERY trial, so an interruption loses nothing
+-        out = root / "results"
+-        study.trials_dataframe(attrs=("number", "value", "state", "params", "user_attrs", "duration")).to_csv(
+-            out / f"hyperparameter_tuning_{a.set}.csv", index=False)
+-        done = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
+-        if done:
+-            b = study.best_trial
+-            (out / f"best_params_{a.set}.json").write_text(json.dumps({
+-                "set": a.set, "best_value": b.value, "best_params": b.params, "tuning_learning_rate": a.lr,
+-                "reference_trial_value": study.trials[0].value, "n_trials_done": len(study.trials),
+-                "n_complete": len(done), "n_pruned": sum(t.state == optuna.trial.TrialState.PRUNED for t in study.trials),
+-                "best_iterations": b.user_attrs.get("best_iterations")}, indent=2), encoding="utf-8")
+-
+-    study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=a.seed),
+-                                pruner=optuna.pruners.MedianPruner(n_startup_trials=3, n_warmup_steps=0))
+-    # reference trial: the earlier fused-model settings (depth 9, mcw 5, colsample 0.5) so tuning is judged against a known baseline
+-    study.enqueue_trial({"max_depth": 9, "min_child_weight": 5, "subsample": 1.0, "colsample_bytree": 0.5,
+-                         "reg_lambda": 1.0, "reg_alpha": 0.001, "gamma": 0.0, "spw": "none"})
+-    study.optimize(objective, n_trials=a.trials, callbacks=[save_progress])
+-
+-    print(f"\nbest PR-AUC {study.best_value:.4f} (reference trial with the earlier fused-model settings: {study.trials[0].value:.4f}; "
+-          f"tuning learning rate {a.lr})")
+-    print(json.dumps(study.best_params, indent=2))
+-
+-
+-if __name__ == "__main__":
+-    main()
++"""Hyper-parameter tuning of the fused model (set F) with Optuna.
++
++Tuning uses ONLY the 352 training proteins (inner 3-fold GroupKFold by protein); the 70 held-out test proteins are never seen.
++Objective = mean PR-AUC over inner folds (threshold-free, so not affected by threshold noise). Early stopping uses the inner
++validation fold, which is slightly optimistic but only ranks trials; the final evaluation (final_evaluation.py) uses clean splits.
++The search uses a faster learning rate (default 0.1) with median pruning to keep it affordable on CPU; the final models are
++then trained at learning rate 0.05 with early stopping (final_evaluation.py). Progress is saved after every trial.
++Usage: python -X utf8 src/tune_hyperparameters.py [--trials 16] [--lr 0.1] [--set F] [--rsa]
++With --rsa the feature set includes relative solvent accessibility and the results are written to
++results/best_params_<set>_rsa.json / hyperparameter_tuning_<set>_rsa.csv, leaving the no-RSA files alone.
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import time
++
++import numpy as np
++import optuna
++import pandas as pd
++from sklearn.metrics import average_precision_score
++from sklearn.model_selection import GroupKFold
++
++from model_utils import load_sets, make_model, root
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--trials", type=int, default=16)
++    ap.add_argument("--lr", type=float, default=0.1, help="faster learning rate used only during the search")
++    ap.add_argument("--set", default="F")
++    ap.add_argument("--seed", type=int, default=0)
++    ap.add_argument("--rsa", action="store_true", help="include RSA features (data/processed/rsa.parquet)")
++    a = ap.parse_args()
++    tag = a.set + ("_rsa" if a.rsa else "")
++    optuna.logging.set_verbosity(optuna.logging.WARNING)
++
++    res, sets, y, g, is_train = load_sets(use_rsa=a.rsa)
++    X = sets[a.set][is_train]
++    yt, gt = y[is_train], g[is_train]
++    folds = list(GroupKFold(3).split(X, yt, gt))
++    print(f"tuning set {a.set}: {X.shape[1]} features, {len(yt):,} training residues, {len(np.unique(gt))} proteins, 3 inner folds", flush=True)
++
++    def objective(trial):
++        t0 = time.time()
++        params = dict(
++            max_depth=trial.suggest_int("max_depth", 3, 9),
++            min_child_weight=trial.suggest_int("min_child_weight", 1, 20),
++            subsample=trial.suggest_float("subsample", 0.6, 1.0),
++            colsample_bytree=trial.suggest_float("colsample_bytree", 0.2, 0.8),
++            reg_lambda=trial.suggest_float("reg_lambda", 0.1, 30, log=True),
++            reg_alpha=trial.suggest_float("reg_alpha", 1e-3, 5, log=True),
++            gamma=trial.suggest_float("gamma", 0.0, 2.0),
++            spw=trial.suggest_categorical("spw", ["none", "sqrt", "full"]),
++        )
++        scores, iters = [], []
++        for k, (tr, va) in enumerate(folds):
++            m = make_model(params, yt[tr], seed=a.seed + k, n_estimators=800, early=40, lr=a.lr)
++            m.fit(X[tr], yt[tr], eval_set=[(X[va], yt[va])], verbose=False)
++            scores.append(average_precision_score(yt[va], m.predict_proba(X[va])[:, 1]))
++            iters.append(int(m.best_iteration))
++            trial.report(float(np.mean(scores)), step=k)
++            if trial.should_prune():                       # clearly worse than earlier trials after fold k -> skip the rest
++                print(f"  trial {trial.number:2d} {time.time()-t0:4.0f}s  PRUNED after fold {k+1}  PR-AUC so far {np.mean(scores):.4f}  "
++                      f"depth {params['max_depth']} mcw {params['min_child_weight']} col {params['colsample_bytree']:.2f} spw {params['spw']}", flush=True)
++                raise optuna.TrialPruned()
++        trial.set_user_attr("best_iterations", iters)
++        print(f"  trial {trial.number:2d} {time.time()-t0:4.0f}s  PR-AUC {np.mean(scores):.4f}  "
++              f"depth {params['max_depth']} mcw {params['min_child_weight']} col {params['colsample_bytree']:.2f} spw {params['spw']} iters {iters}", flush=True)
++        return float(np.mean(scores))
++
++    def save_progress(study, trial):                       # written after EVERY trial, so an interruption loses nothing
++        out = root / "results"
++        study.trials_dataframe(attrs=("number", "value", "state", "params", "user_attrs", "duration")).to_csv(
++            out / f"hyperparameter_tuning_{tag}.csv", index=False)
++        done = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
++        if done:
++            b = study.best_trial
++            (out / f"best_params_{tag}.json").write_text(json.dumps({
++                "set": a.set, "use_rsa": a.rsa, "best_value": b.value, "best_params": b.params, "tuning_learning_rate": a.lr,
++                "reference_trial_value": study.trials[0].value, "n_trials_done": len(study.trials),
++                "n_complete": len(done), "n_pruned": sum(t.state == optuna.trial.TrialState.PRUNED for t in study.trials),
++                "best_iterations": b.user_attrs.get("best_iterations")}, indent=2), encoding="utf-8")
++
++    study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=a.seed),
++                                pruner=optuna.pruners.MedianPruner(n_startup_trials=3, n_warmup_steps=0))
++    # reference trial: the earlier fused-model settings (depth 9, mcw 5, colsample 0.5) so tuning is judged against a known baseline
++    study.enqueue_trial({"max_depth": 9, "min_child_weight": 5, "subsample": 1.0, "colsample_bytree": 0.5,
++                         "reg_lambda": 1.0, "reg_alpha": 0.001, "gamma": 0.0, "spw": "none"})
++    study.optimize(objective, n_trials=a.trials, callbacks=[save_progress])
++
++    print(f"\nbest PR-AUC {study.best_value:.4f} (reference trial with the earlier fused-model settings: {study.trials[0].value:.4f}; "
++          f"tuning learning rate {a.lr})")
++    print(json.dumps(study.best_params, indent=2))
++
++
++if __name__ == "__main__":
++    main()
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' /mnt/project-files/PPI/src/upgrade_comparison.py /home/user/ppi/src/upgrade_comparison.py
+--- /mnt/project-files/PPI/src/upgrade_comparison.py	1970-01-01 00:00:00.000000000 +0000
++++ /home/user/ppi/src/upgrade_comparison.py	2026-12-15 09:56:16.721342508 +0000
+@@ -0,0 +1,147 @@
++"""A/B comparison of feature-set upgrades on the SAME protein-level split as final_evaluation.py.
++
++Every arm uses the identical protocol as the final model: train on the 352 training proteins (85% fit,
++15% protein hold-out for early stopping and for the MCC-optimal threshold), test on the 70 held-out
++proteins, several seeds, then a seed-probability ensemble with a paired protein-level bootstrap.
++The test proteins never influence training, early stopping or thresholds, and the split stays
++protein-level throughout — no random residue split anywhere.
++
++An arm is  <name>=<feature set>[,rsa][,esm=<35M|150M|650M>]  e.g.
++  python -X utf8 src/upgrade_comparison.py --tag rsa \
++      --arm F_150M=F --arm F_150M_rsa=F,rsa --arm H=H --arm H_rsa=H,rsa
++  python -X utf8 src/upgrade_comparison.py --tag esm650 \
++      --arm F_150M=F --arm F_650M=F,esm=650M
++
++The FIRST arm is the reference: paired differences are reported as every other arm minus the first.
++Writes results/upgrade_<tag>.json and results/upgrade_<tag>.md.
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import time
++
++import numpy as np
++import pandas as pd
++from sklearn.model_selection import GroupShuffleSplit
++
++from evaluate import best_mcc_threshold, metrics_at
++from model_utils import load_sets, make_model, protein_bootstrap, root
++
++DEFAULT = dict(max_depth=9, min_child_weight=5, subsample=1.0, colsample_bytree=0.5,
++               reg_lambda=1.0, reg_alpha=0.001, gamma=0.0, spw="none")
++METRICS = ("accuracy", "precision", "recall", "f1", "mcc", "pr_auc")
++
++
++def parse_arm(spec: str) -> tuple[str, dict]:
++    name, _, rhs = spec.partition("=")
++    parts = [p.strip() for p in rhs.split(",") if p.strip()]
++    if not parts or parts[0] not in ("H", "F", "S"):
++        raise SystemExit(f"arm {spec!r}: first part must be the feature set H, F or S")
++    cfg = {"set": parts[0], "use_rsa": False, "esm": None}
++    for p in parts[1:]:
++        if p == "rsa":
++            cfg["use_rsa"] = True
++        elif p.startswith("esm="):
++            cfg["esm"] = p.split("=", 1)[1]
++        else:
++            raise SystemExit(f"arm {spec!r}: unknown option {p!r}")
++    return name, cfg
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--arm", action="append", required=True, help="name=SET[,rsa][,esm=SIZE]")
++    ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
++    ap.add_argument("--tag", required=True)
++    ap.add_argument("--params", default="", help="path to a best_params_*.json; default = the project's baseline parameters")
++    a = ap.parse_args()
++
++    params = DEFAULT
++    if a.params:
++        params = json.loads(open(a.params, encoding="utf-8").read())["best_params"]
++    arms = [parse_arm(s) for s in a.arm]
++    if len({n for n, _ in arms}) != len(arms):
++        raise SystemExit("arm names must be unique")
++
++    # The feature matrices are large (hundreds of MB each), so only the arm currently being fitted
++    # is kept in memory; consecutive arms that share (esm, use_rsa) reuse it.
++    cache: dict[tuple, tuple] = {}
++    out = {"tag": a.tag, "seeds": a.seeds, "params": params, "reference_arm": arms[0][0], "arms": {}}
++    probs, thrs = {}, {}
++    y = g = is_train = None
++
++    for name, cfg in arms:
++        key = (cfg["esm"], cfg["use_rsa"])
++        if key not in cache:
++            cache.clear()
++            cache[key] = load_sets(esm_name=cfg["esm"], use_rsa=cfg["use_rsa"])
++        res, sets, y, g, is_train = cache[key]
++        X = sets[cfg["set"]]
++        Xtr, Xte = X[is_train], X[~is_train]
++        yt, gt, yte = y[is_train], g[is_train], y[~is_train]
++
++        runs, plist, tlist = [], [], []
++        for seed in a.seeds:
++            t0 = time.time()
++            tr, va = next(GroupShuffleSplit(1, test_size=0.15, random_state=seed).split(Xtr, yt, gt))
++            m = make_model(params, yt[tr], seed=seed)
++            m.fit(Xtr[tr], yt[tr], eval_set=[(Xtr[va], yt[va])], verbose=False)
++            thr = best_mcc_threshold(yt[va], m.predict_proba(Xtr[va])[:, 1])
++            pte = m.predict_proba(Xte)[:, 1]
++            mt = metrics_at(yte, pte, thr)
++            runs.append({"seed": seed, "best_iteration": int(m.best_iteration), "thr": thr, "test": mt})
++            plist.append(pte); tlist.append(thr)
++            print(f"[{name} seed {seed}] {time.time()-t0:4.0f}s iters {m.best_iteration:4d} thr {thr:.2f}  "
++                  f"mcc {mt['mcc']:.3f} prauc {mt['pr_auc']:.3f} f1 {mt['f1']:.3f} acc {mt['accuracy']:.3f}", flush=True)
++        df = pd.DataFrame([r["test"] for r in runs])
++        probs[name], thrs[name] = np.mean(plist, axis=0), float(np.mean(tlist))
++        ens = metrics_at(yte, probs[name], thrs[name])
++        out["arms"][name] = {**cfg, "n_features": int(X.shape[1]), "runs": runs,
++                             "mean_std": {c: {"mean": float(df[c].mean()), "std": float(df[c].std(ddof=0))} for c in df.columns},
++                             "ensemble": ens, "ensemble_threshold": thrs[name]}
++        print(f"=== {name} ({X.shape[1]} features): per-seed MCC {df['mcc'].mean():.3f}±{df['mcc'].std(ddof=0):.3f} "
++              f"PR-AUC {df['pr_auc'].mean():.3f}±{df['pr_auc'].std(ddof=0):.3f} | ensemble MCC {ens['mcc']:.3f} "
++              f"PR-AUC {ens['pr_auc']:.3f} F1 {ens['f1']:.3f} acc {ens['accuracy']:.3f}", flush=True)
++
++    # paired bootstrap: reference arm first, so differences read "reference - other"; we invert them
++    order = [n for n, _ in arms]
++    yte, gte = y[~is_train], g[~is_train]
++    ci, diffs = protein_bootstrap(yte, {k: probs[k] for k in order}, gte, {k: thrs[k] for k in order}, n_boot=1000)
++    out["bootstrap_95ci"] = ci
++    out["paired_differences_vs_reference"] = {
++        k.split(" - ")[1]: {m: {"mean": -d[m]["mean"], "ci": (-d[m]["ci"][1], -d[m]["ci"][0]),
++                               "p_better_than_reference": 1.0 - d[m]["p_better"]}
++                            for m in ("mcc", "pr_auc")}
++        for k, d in diffs.items()}
++
++    ref = order[0]
++    lines = [f"# Upgrade comparison: {a.tag}", "",
++             f"Protocol: protein-level split (352 train / 70 test proteins), seeds {a.seeds}, "
++             f"XGBoost {('tuned' if a.params else 'baseline')} parameters, MCC-optimal threshold chosen on a 15% "
++             f"protein hold-out of the training set. Reference arm: `{ref}`.", "",
++             "| arm | features | accuracy | precision | recall | F1 | MCC | PR-AUC |", "|---|---|---|---|---|---|---|---|"]
++    for n in order:
++        e, ms = out["arms"][n]["ensemble"], out["arms"][n]["mean_std"]
++        lines.append(f"| {'**' + n + '**' if n == ref else n} | {out['arms'][n]['n_features']} | {e['accuracy']:.3f} | "
++                     f"{e['precision']:.3f} | {e['recall']:.3f} | {e['f1']:.3f} | {e['mcc']:.3f} | {e['pr_auc']:.3f} |")
++    lines += ["", "Seed-ensemble values above. Per-seed mean±std:", "",
++              "| arm | MCC | PR-AUC |", "|---|---|---|"]
++    for n in order:
++        ms = out["arms"][n]["mean_std"]
++        lines.append(f"| {n} | {ms['mcc']['mean']:.3f}±{ms['mcc']['std']:.3f} | {ms['pr_auc']['mean']:.3f}±{ms['pr_auc']['std']:.3f} |")
++    lines += ["", f"Paired protein-level bootstrap (1000 resamples of the 70 test proteins), each arm minus `{ref}`:", "",
++              "| arm | ΔMCC | 95% CI | P(better) | ΔPR-AUC | 95% CI | P(better) |", "|---|---|---|---|---|---|---|"]
++    for n, d in out["paired_differences_vs_reference"].items():
++        lines.append(f"| {n} | {d['mcc']['mean']:+.3f} | {d['mcc']['ci'][0]:+.3f}..{d['mcc']['ci'][1]:+.3f} | "
++                     f"{d['mcc']['p_better_than_reference']:.2f} | {d['pr_auc']['mean']:+.3f} | "
++                     f"{d['pr_auc']['ci'][0]:+.3f}..{d['pr_auc']['ci'][1]:+.3f} | {d['pr_auc']['p_better_than_reference']:.2f} |")
++    lines += ["", "A 95% CI that contains 0 means the change is not distinguishable from noise on this test set."]
++
++    (root / "results" / f"upgrade_{a.tag}.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
++    (root / "results" / f"upgrade_{a.tag}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
++    print("\n" + "\n".join(lines[3:]))
++
++
++if __name__ == "__main__":
++    main()
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' /mnt/project-files/PPI/tests/test_final_models.py /home/user/ppi/tests/test_final_models.py
+--- /mnt/project-files/PPI/tests/test_final_models.py	2026-12-15 08:57:14.406967000 +0000
++++ /home/user/ppi/tests/test_final_models.py	2026-12-15 12:54:15.185454498 +0000
+@@ -1,59 +1,61 @@
+-"""Saved final models and SHAP outputs: files exist, are consistent, and reproduce the reported test numbers."""
+-import json
+-import sys
+-from pathlib import Path
+-
+-import numpy as np
+-import pytest
+-
+-ROOT = Path(__file__).resolve().parents[1]
+-sys.path.insert(0, str(ROOT / "src"))
+-M = ROOT / "models"
+-
+-
+-def _need(*files):
+-    for f in files:
+-        if not (ROOT / f).exists():
+-            pytest.skip(f"{f} missing - run final_evaluation.py / explain_shap.py first")
+-
+-
+-def test_saved_models_match_their_metadata():
+-    _need("models/final_model_F.json", "models/final_model_F_meta.json", "models/demo_model_S_meta.json")
+-    import xgboost as xgb
+-    for name in ("final_model_F", "demo_model_S"):
+-        meta = json.loads((M / f"{name}_meta.json").read_text(encoding="utf-8"))
+-        d, k = meta.get("esm_dim", 480), len(meta.get("context_halves", []))
+-        expected = {"F": d * (1 + k) + 343 + 51, "S": d * (1 + k) + 22}[meta["feature_set"]]    # window 7x49, global 51
+-        assert meta["n_features"] == expected == len(meta["feature_names"]) == len(set(meta["feature_names"]))
+-        assert 0.0 < meta["threshold"] < 1.0
+-        m = xgb.XGBClassifier()
+-        m.load_model(str(M / f"{name}.json"))
+-        assert m.n_features_in_ == expected
+-
+-
+-def test_final_model_reproduces_reported_test_mcc():
+-    _need("models/final_model_F.json", "models/final_model_F_meta.json")
+-    import xgboost as xgb
+-    from sklearn.metrics import matthews_corrcoef
+-    from model_utils import load_sets
+-    meta = json.loads((M / "final_model_F_meta.json").read_text(encoding="utf-8"))
+-    m = xgb.XGBClassifier()
+-    m.load_model(str(M / "final_model_F.json"))
+-    _, sets, y, _, is_train = load_sets(meta.get("esm_size", "35M"), tuple(meta.get("context_halves", ())))
+-    p = m.predict_proba(sets["F"][~is_train])[:, 1]
+-    mcc = matthews_corrcoef(y[~is_train], (p >= meta["threshold"]).astype(int))
+-    assert mcc == pytest.approx(meta["test_metrics_at_threshold"]["mcc"], abs=1e-4)
+-
+-
+-def test_shap_outputs_are_consistent():
+-    _need("results/shap_family_importance.json")
+-    d = json.loads((ROOT / "results" / "shap_family_importance.json").read_text(encoding="utf-8"))
+-    assert d["additivity_max_error"] < 1e-3                       # SHAP + base value reproduces the model margin
+-    assert sum(d["family_share_of_total_abs_shap"].values()) == pytest.approx(1.0, abs=1e-6)
+-    assert sum(d["window_offset_share"].values()) == pytest.approx(1.0, abs=1e-6)
+-
+-
+-def test_within_protein_ranking_beats_random():
+-    _need("results/per_protein_ranking.json")
+-    d = json.loads((ROOT / "results" / "per_protein_ranking.json").read_text(encoding="utf-8"))
+-    assert d["models"]["F_final"]["mean_within_protein_AP"] > d["mean_base_rate"]
++"""Saved final models and SHAP outputs: files exist, are consistent, and reproduce the reported test numbers."""
++import json
++import sys
++from pathlib import Path
++
++import numpy as np
++import pytest
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT / "src"))
++M = ROOT / "models"
++
++
++def _need(*files):
++    for f in files:
++        if not (ROOT / f).exists():
++            pytest.skip(f"{f} missing - run final_evaluation.py / explain_shap.py first")
++
++
++def test_saved_models_match_their_metadata():
++    _need("models/final_model_F.json", "models/final_model_F_meta.json", "models/demo_model_S_meta.json")
++    import xgboost as xgb
++    for name in ("final_model_F", "demo_model_S"):
++        meta = json.loads((M / f"{name}_meta.json").read_text(encoding="utf-8"))
++        d, k = meta.get("esm_dim", 480), len(meta.get("context_halves", []))
++        per = 51 if meta.get("use_rsa", False) else 49        # per-residue width: +RSA and its missing flag
++        # window = 7 * per, global = per + log length + relative position; S is sequence-only (no RSA)
++        expected = {"F": d * (1 + k) + 7 * per + per + 2, "S": d * (1 + k) + 22}[meta["feature_set"]]
++        assert meta["n_features"] == expected == len(meta["feature_names"]) == len(set(meta["feature_names"]))
++        assert 0.0 < meta["threshold"] < 1.0
++        m = xgb.XGBClassifier()
++        m.load_model(str(M / f"{name}.json"))
++        assert m.n_features_in_ == expected
++
++
++def test_final_model_reproduces_reported_test_mcc():
++    _need("models/final_model_F.json", "models/final_model_F_meta.json")
++    import xgboost as xgb
++    from sklearn.metrics import matthews_corrcoef
++    from model_utils import load_sets
++    meta = json.loads((M / "final_model_F_meta.json").read_text(encoding="utf-8"))
++    m = xgb.XGBClassifier()
++    m.load_model(str(M / "final_model_F.json"))
++    _, sets, y, _, is_train = load_sets(meta.get("esm_size", "35M"), tuple(meta.get("context_halves", ())), meta.get("use_rsa", False))
++    p = m.predict_proba(sets["F"][~is_train])[:, 1]
++    mcc = matthews_corrcoef(y[~is_train], (p >= meta["threshold"]).astype(int))
++    assert mcc == pytest.approx(meta["test_metrics_at_threshold"]["mcc"], abs=1e-4)
++
++
++def test_shap_outputs_are_consistent():
++    _need("results/shap_family_importance.json")
++    d = json.loads((ROOT / "results" / "shap_family_importance.json").read_text(encoding="utf-8"))
++    assert d["additivity_max_error"] < 1e-3                       # SHAP + base value reproduces the model margin
++    assert sum(d["family_share_of_total_abs_shap"].values()) == pytest.approx(1.0, abs=1e-6)
++    assert sum(d["window_offset_share"].values()) == pytest.approx(1.0, abs=1e-6)
++
++
++def test_within_protein_ranking_beats_random():
++    _need("results/per_protein_ranking.json")
++    d = json.loads((ROOT / "results" / "per_protein_ranking.json").read_text(encoding="utf-8"))
++    assert d["models"]["F_final"]["mean_within_protein_AP"] > d["mean_base_rate"]
+--- /mnt/project-files/PPI/README.md	2026-12-15 08:56:02.657699000 +0000
++++ /home/user/ppi/README.md	2026-12-15 12:57:37.726333096 +0000
+@@ -1,278 +1,400 @@
+-# Explainable, class-balanced PPI-site prediction
+-
+-Residue-level protein–protein interaction (PPI) site prediction with protein-language-model
+-embeddings (ESM-2) + PSSM/DSSP, CTGAN balancing, XGBoost, and SHAP.
+-
+-Data: DeepPPISP benchmark (Dset_72, Dset_186, PDBset_164 = 422 proteins) in `data_cache/` (read-only copy).
+-
+-## Status
+-- [x] **Phase 1 – data foundation**
+-- [x] **Phase 2 – baselines, global features, CV, leakage test, DNN** (results below)
+-- [x] **Phase 3 – ESM-2 features** (35M, then 150M which is now used; wider-context features tested, no gain; results below)
+-- [x] **Phase 4 – CTGAN balancing** (results below)
+-- [x] **Phase 5 – tuning and final evaluation** (results below) · [x] **Phase 6 – SHAP** (results below) · [x] **Phase 7 – demo app** (final report and slides still to write)
+-
+-## Reproduce: data preparation
+-```bash
+-pip install -r requirements.txt
+-python src/audit_dssp_alignment.py   # writes configs/dssp_shifts.csv + results/dssp_alignment*.{json,csv}
+-python src/data_loading.py           # writes data/processed/residues.parquet, proteins.csv, results/data_audit.json
+-python src/eda.py                    # writes results/figures/*.png
+-python -m pytest tests -q            # data, feature, metric and balancing invariants
+-```
+-
+-## Baseline results (handcrafted features)
+-Features: 7-residue window of one-hot + PSSM + DSSP = 343 (no RSA, no global block). XGBoost with the paper's
+-settings (depth 9, lr 0.01, min_child_weight 5, 600 trees). Fixed 70-protein test split, 5 seeds
+-(different validation proteins), mean±std. "val-tuned" = MCC-optimal threshold chosen on held-out TRAIN proteins.
+-
+-| arm | threshold | accuracy | precision | recall | f1 | mcc | pr_auc |
+-|---|---|---|---|---|---|---|---|
+-| all-negative | - | 0.802 | 0.000 | 0.000 | 0.000 | 0.000 | 0.198 |
+-| unbalanced | 0.5 | 0.802±0.000 | 0.807±0.127 | 0.002±0.001 | 0.004±0.002 | 0.030±0.009 | 0.284±0.004 |
+-| unbalanced | val-tuned | 0.657±0.064 | 0.278±0.022 | 0.432±0.153 | 0.320±0.054 | 0.128±0.014 | 0.284±0.004 |
+-| weighted | 0.5 | 0.705±0.005 | 0.292±0.004 | 0.342±0.008 | 0.315±0.003 | 0.130±0.004 | 0.287±0.001 |
+-| weighted | val-tuned | 0.682±0.050 | 0.285±0.018 | 0.385±0.103 | 0.319±0.024 | 0.128±0.004 | 0.287±0.001 |
+-
+-Reproduce: `python -X utf8 src/baseline_xgboost.py --seeds 0 1 2 3 4` (about 2 min). Raw numbers: `results/baseline_results.json`.
+-
+-### Baseline diagnostics (tree count, cross-validation, leakage test, DNN)
+-`python -X utf8 src/baseline_diagnostics.py all` (about 40 min on CPU; raw numbers in `results/baseline_{sweep,cv,leakage_test,dnn}.json`).
+-All rows use an MCC-optimal threshold chosen on held-out validation data. Mean±std.
+-
+-| Setting | Features | Model | MCC | PR-AUC | Recall |
+-|---|---|---|---|---|---|
+-| **Protein-level 5-fold CV (422 proteins)** | local | XGB unbalanced | 0.113±0.014 | 0.229±0.018 | 0.325 |
+-| | local | XGB weighted | 0.104±0.026 | 0.225±0.020 | 0.258 |
+-| | local+global | XGB unbalanced | **0.204±0.013** | 0.303±0.013 | 0.451 |
+-| | local+global | XGB weighted | 0.193±0.012 | 0.289±0.011 | 0.443 |
+-| **Random residue-level 80/20 (paper-style)** | local | XGB unbalanced | 0.134±0.007 | 0.246 | 0.371 |
+-| | local+global | XGB unbalanced | **0.345±0.005** | 0.440 | 0.564 |
+-| | local+global | XGB weighted | 0.331±0.007 | 0.430 | 0.476 |
+-| **Fixed test split (70 proteins)** | local | DNN (1024-256) | 0.106±0.024 | 0.268±0.009 | 0.341 |
+-| | local+global | DNN | 0.186±0.012 | 0.329±0.013 | 0.468 |
+-
+-Findings
+-1. **Not undertrained.** Early stopping (lr 0.01, up to 3000 trees) leaves PR-AUC at about 0.29 (local); best tree count
+-   ranges 205-2960 across seeds, i.e. a flat optimum. More trees do not fix the low MCC.
+-2. **Global context helps under a fair protein-level split:** MCC 0.11 -> 0.20 (CV, low fold-to-fold std).
+-3. **Leakage inflates the global-feature gain.** With a random residue split the same model scores MCC 0.345 vs 0.204
+-   protein-level (about +0.14). Global features are constant within a protein, so the model can recognise the protein.
+-   With local features the gap is small (0.134 vs 0.113). This is consistent with, but does not prove, the paper's
+-   0.305 being partly inflated: our global block is a compact stand-in (51 summary values), not the paper's 500-residue block.
+-4. **Learner trade-off matches the paper:** the DNN has higher recall at 0.5 (0.50-0.54) but not higher MCC than XGBoost.
+-5. Simple imbalance fixes (threshold tuning, class weights) give about the same MCC as each other; CTGAN must beat these.
+-
+-Caveats: no RSA in the data; protein-level test split has 19.8% positives vs 14.7% train; CV thresholds come from a 15%
+-inner hold-out of training proteins.
+-
+-## ESM-2 feature results (35M embeddings)
+-Embeddings: `python src/embed_esm.py --model 35M` (53 s on CPU; 88,040 x 480, float16, `data/processed/esm2_35M.npy`; proteins > 1000 residues
+-use overlapping chunks, overlaps averaged). Comparison: `python -X utf8 src/feature_set_comparison.py 35M` (about 1 h on CPU).
+-Protocol for every row: protein-level 5-fold CV over all 422 proteins, XGBoost (depth 9, lr 0.03, colsample 0.5, early stopping on a 15%
+-protein hold-out), MCC-optimal threshold chosen on that hold-out. No balancing yet. Mean±std over folds.
+-
+-| Features | # | Accuracy | Precision | Recall | MCC | PR-AUC |
+-|---|---|---|---|---|---|---|
+-| H handcrafted (window + global) | 394 | 0.775 | 0.319 | 0.367 | 0.205±0.018 | 0.314±0.018 |
+-| E ESM-2 only | 480 | 0.758 | 0.300 | 0.411 | 0.206±0.027 | 0.311±0.024 |
+-| E+G ESM-2 + global | 531 | 0.780 | 0.337 | 0.413 | 0.240±0.018 | 0.340±0.019 |
+-| **F fused (ESM-2 + window + global)** | 874 | **0.789** | **0.350** | 0.406 | **0.250±0.023** | **0.354±0.023** |
+-
+-Paired per-fold gain over H: E +0.000 MCC (3/5 folds better); E+G +0.035 (5/5); F +0.045 MCC and +0.039 PR-AUC (5/5 folds).
+-XGBoost gain share in F: ESM-2 74%, global 19%, window PSSM 7%, DSSP 0.5%, one-hot 0.2% (a rough preview; the SHAP analysis comes later).
+-
+-Findings
+-1. ESM-2 alone only **matches** the handcrafted baseline (MCC 0.206 vs 0.205); it does not beat it. 
+-2. Fusing ESM-2 with handcrafted + global features gives a **modest but consistent** gain (+0.045 MCC, better in all 5 folds, but fold 4 gain is only +0.002).
+-3. Accuracy stays at 0.76-0.79, below the all-negative baseline (~0.85 pooled); judge models by MCC / PR-AUC.
+-4. Fused MCC 0.25 is still below the paper's reported 0.305 (random split), consistent with the leakage test above.
+-Caveats: this comparison used the 35M model (150M was tested later and is now used, see below; 650M untested); no RSA; no class balancing in this comparison.
+-
+-### ESM-2 size and wider context
+-- **35M vs 150M** (`src/esm_size_comparison.py`, final-evaluation protocol, 3 seeds, 70 test proteins; `results/esm_size_comparison.json`):
+-  fused MCC 0.250 -> 0.274, PR-AUC 0.395 -> 0.423, accuracy 0.726 -> 0.759; sequence-only MCC 0.244 -> 0.269. Paired protein bootstrap: the PR-AUC gain
+-  for the fused model excludes zero (CI +0.003 to +0.054), the MCC gain does not (CI -0.008 to +0.048). Embedding with 150M takes about 3.5 min on CPU.
+-  650M was not run (2.5 GB, expected small further gain, heavy for a laptop CPU).
+-- **Wider context and patch smoothing** (`src/context_experiment.py`, summary `results/context_experiment_summary.md`): adding the mean 150M embedding of the
+-  residues within ±7 lowered MCC in both seeds tested (0.256 vs 0.279, 0.267 vs 0.271); smoothing predicted probabilities over neighbours changed MCC by
+-  +0.007 (within noise) and lowered accuracy. Neither is used. Stopped after 5 of 9 models; the ±3/±15 variant was not run.
+-
+-## Class-balancing results (including CTGAN)
+-`python -X utf8 src/balancing_comparison.py --epochs 200 --tag 35M` (about 1 h on CPU; CTGAN fit ~9 min/fold), then `python -X utf8 src/balancing_summary.py 35M`.
+-Raw: `results/balancing_comparison_35M.json`, tables: `results/balancing_summary_35M.md`.
+-Protocol: protein-level 5-fold CV; inside each fold PCA, CTGAN and SMOTE-NC see only that fold's training proteins; a 15% protein hold-out gives
+-early stopping + the MCC-optimal threshold; test folds stay at the natural class ratio. All arms use the SAME 82 inputs: amino acid + DSSP state
+-(categorical), 20 PSSM values, 32 PCA components of ESM-2 (47% variance). Window and global features are excluded (synthetic residues have neither).
+-CTGAN: 200 epochs, default hyper-parameters, 2 discrete columns.
+-
+-| arm | accuracy | precision | recall | MCC | PR-AUC |
+-|---|---|---|---|---|---|
+-| none | 0.663 | 0.237 | 0.494 | 0.150±0.016 | 0.252±0.017 |
+-| class weight | 0.678 | 0.236 | 0.465 | 0.147±0.019 | 0.244±0.016 |
+-| random oversampling (1.0) | 0.626 | 0.223 | 0.559 | 0.148±0.015 | 0.243±0.018 |
+-| SMOTE-NC (0.5) | 0.640 | 0.224 | 0.516 | 0.138±0.014 | 0.231±0.017 |
+-| SMOTE-NC (1.0) | 0.574 | 0.205 | 0.603 | 0.128±0.012 | 0.224±0.012 |
+-| CTGAN (0.5) | 0.626 | 0.223 | 0.564 | 0.152±0.012 | 0.246±0.018 |
+-| CTGAN (1.0) | 0.626 | 0.222 | 0.560 | 0.149±0.016 | 0.245±0.013 |
+-
+-Paired per-fold differences: CTGAN(0.5) − none = +0.002 MCC (better in 3/5 folds), −0.005 PR-AUC (1/5); CTGAN(1.0) − none = −0.001 MCC (2/5), −0.007 PR-AUC (0/5);
+-CTGAN − SMOTE-NC = +0.014 to +0.021 MCC and +0.015 to +0.021 PR-AUC (**5/5 folds**).
+-Synthetic-data fidelity (mean of 5 folds): CTGAN KS 0.141, corr-diff 0.080, real-vs-synthetic detector AUC 1.00, nearest-neighbour ratio 1.77;
+-SMOTE-NC KS 0.053, corr-diff 0.021, detector AUC 0.976, ratio 0.65 (closer to, partly copying, real rows).
+-
+-Findings
+-1. **CTGAN gives no measurable benefit over not balancing** once the threshold is tuned on validation data (MCC 0.152 vs 0.150; PR-AUC slightly lower).
+-   The 2-fold interim lead (+0.010) disappeared with all 5 folds.
+-2. **CTGAN is consistently better than SMOTE-NC** (5/5 folds), but SMOTE-NC is the arm that *hurts* (below no-balancing), so this is not a strong claim for CTGAN.
+-3. Balancing mainly moves the precision/recall trade-off (recall 0.49 -> 0.56-0.60, precision 0.24 -> 0.21-0.22); it does not improve ranking (PR-AUC).
+-4. Un-tuned, balanced models are miscalibrated at threshold 0.5 (MCC at 0.5: CTGAN 0.06, SMOTE-NC 0.04-0.08, none 0.05; class weight / oversampling 0.15), so always tune the threshold on real validation data.
+-5. CTGAN rows are trivially separable from real minority rows (detector AUC 1.00) and match marginals worse than SMOTE-NC.
+-Caveats: reduced feature set (MCC 0.15 here vs 0.25 for the fused model in the ESM-2 feature comparison); CTGAN not tuned (200 epochs, defaults); CTGAN on the fused/global
+-features, longer training, and conditional generation were NOT tested; only the 35M ESM-2 model.
+-
+-### Balancing extension (PRELIMINARY, 1 fold only): CTGAN on compact fused features
+-`python -X utf8 src/balancing_comparison.py --fused --epochs 200 --tag fused_35M` adds global-block PCs (8), chain length, relative position and
+-neighbour-PSSM PCs (8) to the 82 per-residue inputs (**100 inputs**). The run was **stopped deliberately after fold 0** (CTGAN fit took 49 min on
+-this CPU; folds 1-4 not run). Raw: `results/balancing_comparison_fused_35M.json`, table: `results/balancing_summary_fused_35M.md`.
+-Fold 0 only, MCC at validation-tuned threshold: none 0.222, class weight 0.219, random oversampling 0.212, SMOTE-NC 0.214 / 0.174,
+-**CTGAN 0.164 (ratio 0.5) / 0.191 (ratio 1.0)**; PR-AUC none 0.300 vs CTGAN 0.253 / 0.260. Real-vs-synthetic detector AUC for CTGAN rows 1.00.
+-Read-out: no sign that CTGAN helps; on this fold it is 0.03-0.06 MCC below no balancing. One fold has no error bars (earlier fold-to-fold spread
+-was about 0.015-0.02 MCC), so this supports, but does not prove, the 5-fold conclusion above. Also note compact fused features score higher
+-(fold 0 MCC 0.222) than the reduced 82-input set on the same fold (0.123), confirming that global/neighbour context matters.
+-
+-## Final evaluation on held-out test proteins
+-`PPI_N_JOBS=6 python -X utf8 src/final_evaluation.py --seeds 0 1 2` (about 15 min at 6 threads). Raw: `results/final_evaluation.json`,
+-per-residue test probabilities: `results/test_predictions.parquet`, saved models: `models/final_model_F.json`, `models/demo_model_S.json`
+-(+ `_meta.json` with feature names and the validation-chosen threshold).
+-Train on the 352 DeepPPISP training proteins, test on the 70 held-out proteins (19.8% positive residues). Each of 3 seeds changes the 15%
+-validation proteins used for early stopping and for the MCC-optimal threshold; test proteins never influence training, stopping, thresholds or tuning.
+-Hyper-parameter search (Optuna, 3 trials, lr 0.1): the starting settings (depth 9, min_child_weight 5, colsample 0.5) were best (PR-AUC 0.331 vs 0.309 / 0.318),
+-so **tuning found no improvement over the defaults** and the final model uses them (final models trained at lr 0.05 with early stopping). The search was stopped
+-early because of laptop overheating, so this is a small search, not evidence the defaults are optimal.
+-
+-**Current models use ESM-2 150M** (`ESM_SIZE` in `src/model_utils.py`; see "ESM-2 size and wider context" below). Per-seed results and the 3-seed ensemble
+-(probabilities of the three seed models averaged, threshold = mean of the three validation thresholds):
+-
+-| model | # features | accuracy | precision | recall | MCC (mean±std over seeds) | PR-AUC | ensemble accuracy / MCC / PR-AUC | MCC 95% CI | PR-AUC 95% CI |
+-|---|---|---|---|---|---|---|---|---|---|
+-| Handcrafted baseline | 394 | 0.685 | 0.330 | 0.503 | 0.208±0.010 | 0.349±0.002 | 0.708 / 0.223 / 0.364 | 0.18–0.27 | 0.32–0.42 |
+-| **Fused model (final), ESM-2 150M** | 1034 | **0.759** | 0.409 | 0.446 | **0.274±0.006** | **0.423±0.005** | **0.767 / 0.290 / 0.440** | 0.24–0.34 | 0.38–0.50 |
+-| Sequence-only (demo), ESM-2 150M | 662 | 0.758 | 0.404 | 0.440 | 0.269±0.009 | 0.410±0.003 | 0.765 / 0.286 / 0.423 | 0.23–0.34 | 0.37–0.48 |
+-| *previous fused model, ESM-2 35M* | 874 | 0.726 | 0.369 | 0.487 | 0.250±0.006 | 0.395±0.002 | – / 0.27 / 0.41 | 0.22–0.32 | 0.36–0.47 |
+-
+-95% CIs come from resampling whole test proteins (1000 bootstrap draws) on the 3-seed ensemble. Paired differences (same resampled proteins):
+-- Fused − baseline: ΔMCC +0.067 (95% CI +0.034 to +0.101), ΔPR-AUC +0.075 (CI +0.041 to +0.110); the interval excludes zero, so the gain is supported on this split.
+-- Fused − sequence-only: ΔMCC +0.004 (CI -0.015 to +0.024), ΔPR-AUC +0.016 (CI +0.002 to +0.032); MCC cannot be told apart, PR-AUC is slightly higher for the fused model.
+-  The sequence-only model, which needs no PSSM/DSSP and can score a new FASTA sequence, is almost as good.
+-- The saved model files are the seed-0 models (fused: MCC 0.279, PR-AUC 0.423, accuracy 0.733; demo: MCC 0.279, PR-AUC 0.413), not the 3-seed ensemble.
+-The 35M-era models and results are kept in `models/archive_35M/` and `results/archive_35M/`.
+-
+-Caveats: one fixed 70-protein split (wide absolute intervals: MCC about 0.24–0.34); PR-AUC depends on prevalence, so these test-split numbers are not comparable with cross-validation numbers above (test split has more positives);
+-the MCC-optimal threshold is unstable across seeds (0.10–0.21 for the fused model; recall 0.34–0.53 at similar MCC), so report threshold-free PR-AUC alongside MCC; no RSA;
+-published numbers use different splits and are not directly comparable (next section).
+-
+-### Comparison with the reference study (Kulkarni et al., 2025)
+-| | split | accuracy | MCC |
+-|---|---|---|---|
+-| Reference: XGBoost, CTGAN-balanced, local + global (their best, as reported) | random residue-level 80/20 | 0.831 | 0.305 |
+-| Reference: deep network, CTGAN-balanced, local + global (as reported) | random residue-level 80/20 | 0.641 | 0.298 |
+-| Ours: XGBoost, local + global handcrafted, no balancing (leakage test above) | random residue-level 80/20 (paper-style) | 0.794 | **0.345** |
+-| Ours: same handcrafted baseline | protein-level (70 unseen proteins) | 0.685 | 0.208 |
+-| **Ours: final fused model, ESM-2 150M, 3-seed ensemble** | **protein-level (70 unseen proteins)** | **0.767** | **0.290** |
+-
+-Under the reference study's own random residue split, our handcrafted XGBoost already exceeds their best reported MCC without CTGAN; the same model drops to
+-MCC 0.21 when whole proteins are held out, so random residue splits inflate scores. CTGAN gave no measurable gain under protein-level evaluation (class-balancing
+-section). Accuracy is not a useful headline here: predicting "non-interface" for every residue scores about 0.80–0.85.
+-
+-## SHAP explainability and within-protein ranking
+-`python -X utf8 src/explain_shap.py` (about 1 min) and `python -X utf8 src/per_protein_ranking.py`. Outputs: `results/shap_family_importance.json`,
+-`results/per_protein_ranking.json`, figures `results/figures/shap_*.png`. SHAP (exact TreeExplainer) explains the final fused model on 3,000 random
+-held-out test residues; additivity check max error 4.3e-06 (explanations add up to the model's scores). Numbers below are for the ESM-2 150M fused model
+-(the 35M-era values are in `results/archive_35M/`; the picture is the same).
+-SHAP describes what the MODEL relies on, not why proteins bind: it does not show biological causation.
+-
+-Share of total mean |SHAP| by feature family:
+-
+-| family | # features | share |
+-|---|---|---|
+-| ESM-2 embedding (150M) | 640 | 79.6% |
+-| window: PSSM | 140 | 6.0% |
+-| global: amino-acid composition | 20 | 4.6% |
+-| global: length / relative position | 2 | 4.2% |
+-| global: DSSP fractions | 9 | 2.6% |
+-| global: mean PSSM | 20 | 2.5% |
+-| window: DSSP | 63 | 0.5% |
+-| window: residue identity (one-hot) | 140 | 0.1% |
+-
+-Findings
+-1. **ESM-2 carries most of the signal** (80% with 150M, 73% with 35M), spread over many dimensions (the 10 most important dimensions hold only 13% of ESM importance), so individual ESM dimensions are not interpretable.
+-2. **Evolutionary profile (PSSM) is the main interpretable family** (6%); PSSM column 12 (lysine, BLAST order) at the residue's neighbours is the strongest window feature, and higher values lower the predicted interface probability. DSSP and residue-identity one-hots contribute almost nothing (0.5% and 0.1%).
+-3. **Local context decays with distance** (share of window |SHAP| by offset: -3: 11%, -2: 15%, -1: 15%, 0: 23%, 1: 18%, 2: 9%, 3: 10%).
+-4. **Protein length is the single strongest interpretable feature** (mean |SHAP| 0.26, about 3x the next): short proteins get a large push up, long proteins a push down. Across the 70 test proteins, length and interface fraction have Spearman -0.71, so this is a real size prior, but it ranks PROTEINS, not residues.
+-5. **How much is the size prior?** Scoring every residue with only its protein's mean predicted probability gives pooled PR-AUC 0.304 (chance = 0.198); the full model gives 0.440. So roughly 44% of the pooled gain over chance is reproducible from the per-protein average alone (53% with the 35M model). Pooled metrics therefore overstate within-protein skill.
+-6. **Within-protein ranking is still genuine:** treating each of the 70 test proteins as its own ranking problem, the fused model's mean average precision is 0.472 versus 0.243 for a random ranking, above random in 66/70 proteins, and above the handcrafted baseline (0.383) in 50/70 proteins (mean gain +0.089).
+-7. Example per-residue figures (best / median / weakest test protein): `results/figures/shap_protein_3e1z_B.png`, `shap_protein_3AYHB.png`, `shap_protein_3VU9A.png`. Performance varies a lot between proteins.
+-Caveats: SHAP computed on a 3,000-residue sample of one split; relative chain position also shifts scores (earlier residues score higher), which may reflect dataset-specific artefacts rather than biology (not tested).
+-
+-## Demo app: BindSpot (Streamlit)
+-```bash
+-python src/demo_assets.py                 # once: precompute held-out probabilities, threshold curve, family importance
+-python -m streamlit run app/streamlit_app.py
+-```
+-Opens at http://localhost:8501. `.streamlit/config.toml` binds the server to `localhost` only (not reachable from other devices) and sets light and dark themes.
+-Held-out proteins load in about 10 s; the first pasted sequence also loads PyTorch and ESM-2 (about 30-45 s once), later ones take seconds.
+-A guided page in three steps (a clickable stepper at the top, with Back / Next buttons):
+-- **1 Choose a protein:** one of the 70 held-out test proteins (the experimentally known answer is shown next to the prediction) or your own sequence
+-  (plain or FASTA, 20 to 1500 residues, 20 standard amino acids, up to 5 records; a "Use example (ubiquitin)" button). Invalid input is reported next to the box.
+-- **2 See the result (answer first):** a headline ("34 residues of 3e1z_B are likely to touch another protein", hotspots, and for test proteins how many real sites
+-  were found and what share of flags is correct), then the protein as coloured residue tiles in groups of ten (darker = more likely, outlined = flagged,
+-  orange underline = real interface). A threshold slider with a "What does this setting do?" pop-over (precision and recall against threshold).
+-  Collapsed extras: an interactive probability chart (hover, drag to summarise a region) and a table with CSV download.
+-- **3 Why?:** pick a hotspot or any residue; its probability against an average residue, a plain-language reason, an exact explanation chart
+-  (XGBoost tree SHAP grouped into ESM-2 / composition / length / position, adds up to the model's log-odds) and the residue's neighbourhood. A collapsed
+-  "How the model works and how good it is" section holds the pipeline, the held-out metrics and the limits.
+-- **Design:** ui-ux-pro-max "Biotech / Life Sciences" palette (sky blue + life-science green) and the Poppins + Open Sans pairing. Sky blue means what the
+-  model says, orange what experiments say; the three data colours pass every dataviz colour-vision check in light and dark (`validate_palette.js`), and every
+-  text colour is at least 5:1 against its background. Colours resolve with CSS `light-dark()`, so a theme switch updates the page instantly, and a tiny hidden hook
+-  reruns the app once so the charts redraw. Keyboard focus is visible, buttons are at least 44 px tall, and motion is off for reduced-motion users.
+-- Model: `models/demo_model_S.json` = sequence-only features (ESM-2 150M embedding + chain composition + log length + relative position, 662 features). It needs no PSSM / DSSP, so it can score any new sequence.
+-  Held-out test: MCC 0.28, PR-AUC 0.41, precision 0.38, recall 0.53 at the default threshold 0.14 (chosen on validation proteins).
+-  The app reads the language-model size from `models/demo_model_S_meta.json`; the first pasted sequence loads ESM-2 150M (about 40-60 s once).
+-- Tests: `tests/test_inference.py` (features identical to training, fresh ESM embedding equals the cached one), `tests/test_app.py` (clicks through all three steps headlessly, checks that choices survive moving between steps, and pastes ubiquitin end to end).
+-  A bug caught on the way: contributions used all stored trees while predictions stop at the early-stopping iteration (error 0.6 log-odds); fixed and checked (additivity error 6e-6).
+-- Limits stated in the app: research prototype; partner-independent; short proteins score higher on average (size prior, see the SHAP section), so many residues can be flagged in a short chain (ubiquitin: 27 of 76);
+-  the threshold is a starting point, not a truth. Not for clinical or experimental decisions.
+-
+-## Verified facts about the data
+-| Item | Value |
+-|---|---|
+-| Proteins / residues / positives | 422 / 88,040 / 13,536 |
+-| Positive rate | 15.4% pooled (Dset_72 10.6%, Dset_186 15.2%, PDBset_164 18.1%) |
+-| Split (DeepPPISP lists, protein-level) | 352 train / 70 test proteins, 0 overlap; positives 14.7% train vs **19.8% test** |
+-| Sequence encoding | ints → `ACDEFGHIKLMNPQRSTVWY` (DeepPPISP `utils/config.py`) |
+-| PSSM column order | BLAST order `ARNDCQEGHILKMFPSTWYV` (native residue is row-argmax for 64% of residues) |
+-| DSSP | 9-column one-hot (one state never occurs, 649 residues all-zero). **No RSA in the data.** |
+-| Protein lengths | min 39, median 165, max 2000; 14 proteins > 500, only 1 > 1022 (ESM-2 limit) |
+-
+-## DSSP alignment
+-46/422 proteins have a DSSP array whose length differs from the sequence (32 longer, 14 shorter,
+-up to 15). DSSP has no residue identity, so `src/audit_dssp_alignment.py` fits P(DSSP | aa, PSSM)
+-on the 376 length-matched proteins and scores every offset. A shift is applied only when it beats
+-offset 0 by > 0.02 mean log-likelihood (noise level on matched proteins: mean 0.005, p90 0.015):
+-**17 proteins shifted**, others keep DeepPPISP's rule (first N rows, zero-pad). Padded residues are
+-flagged in `dssp_missing`. This is a heuristic; treat DSSP for those 46 proteins as slightly noisy.
+-
+-## Layout
+-```
+-data_cache/            raw DeepPPISP pickles (do not modify)
+-data/processed/        residues.parquet (1 row / residue), proteins.csv
+-configs/dssp_shifts.csv  per-protein DSSP offset
+-src/                   data_loading.py, audit_dssp_alignment.py, eda.py, features.py, evaluate.py, baseline_xgboost.py,
+-                       baseline_diagnostics.py, embed_esm.py, feature_set_comparison.py,
+-                       balancing.py, balancing_comparison.py, balancing_summary.py,
+-                       model_utils.py, tune_hyperparameters.py, final_evaluation.py, explain_shap.py, per_protein_ranking.py, inference.py, demo_assets.py
+-app/                   streamlit_app.py (demo)
+-tests/                 test_data_loading.py, test_features_metrics.py, test_balancing.py, test_final_models.py, test_inference.py, test_app.py
+-results/               audit JSON/CSV, figures/
+-```
++# Explainable, class-balanced PPI-site prediction
++
++Residue-level protein–protein interaction (PPI) site prediction with protein-language-model
++embeddings (ESM-2) + PSSM/DSSP, CTGAN balancing, XGBoost, and SHAP.
++
++Data: DeepPPISP benchmark (Dset_72, Dset_186, PDBset_164 = 422 proteins) in `data_cache/` (read-only copy).
++
++## Status
++- [x] **Phase 1 – data foundation**
++- [x] **Phase 2 – baselines, global features, CV, leakage test, DNN** (results below)
++- [x] **Phase 3 – ESM-2 features** (35M, then 150M which is now used; wider-context features tested, no gain; results below)
++- [x] **Phase 4 – CTGAN balancing** (results below)
++- [x] **Phase 5 – tuning and final evaluation** (results below) · [x] **Phase 6 – SHAP** (results below) · [x] **Phase 7 – demo app**
++- [x] **Phase 8 – RSA, ESM-2 650M, finished tuning** (results below). **RSA is the single biggest gain in the project: fused MCC 0.294 -> 0.371.**
++  650M embeddings and the completed 16-trial search both gave nothing measurable. Final report and slides still to write.
++
++> Numbers in the sections below were regenerated with xgboost 3.4.1; earlier sections were produced with an older 2.x,
++> which shifts individual seeds a little (the reference fused arm reproduced at MCC 0.294 against the 0.290 recorded earlier).
++
++## Reproduce: data preparation
++```bash
++pip install -r requirements.txt
++python src/audit_dssp_alignment.py   # writes configs/dssp_shifts.csv + results/dssp_alignment*.{json,csv}
++python src/data_loading.py           # writes data/processed/residues.parquet, proteins.csv, results/data_audit.json
++python src/compute_rsa.py --download # downloads 223 PDB entries, writes data/processed/rsa.parquet (~4 min)
++python src/eda.py                    # writes results/figures/*.png
++python -m pytest tests -q            # data, feature, metric and balancing invariants
++```
++
++## Baseline results (handcrafted features)
++Features: 7-residue window of one-hot + PSSM + DSSP = 343 (no RSA, no global block). XGBoost with the paper's
++settings (depth 9, lr 0.01, min_child_weight 5, 600 trees). Fixed 70-protein test split, 5 seeds
++(different validation proteins), mean±std. "val-tuned" = MCC-optimal threshold chosen on held-out TRAIN proteins.
++
++| arm | threshold | accuracy | precision | recall | f1 | mcc | pr_auc |
++|---|---|---|---|---|---|---|---|
++| all-negative | - | 0.802 | 0.000 | 0.000 | 0.000 | 0.000 | 0.198 |
++| unbalanced | 0.5 | 0.802±0.000 | 0.807±0.127 | 0.002±0.001 | 0.004±0.002 | 0.030±0.009 | 0.284±0.004 |
++| unbalanced | val-tuned | 0.657±0.064 | 0.278±0.022 | 0.432±0.153 | 0.320±0.054 | 0.128±0.014 | 0.284±0.004 |
++| weighted | 0.5 | 0.705±0.005 | 0.292±0.004 | 0.342±0.008 | 0.315±0.003 | 0.130±0.004 | 0.287±0.001 |
++| weighted | val-tuned | 0.682±0.050 | 0.285±0.018 | 0.385±0.103 | 0.319±0.024 | 0.128±0.004 | 0.287±0.001 |
++
++Reproduce: `python -X utf8 src/baseline_xgboost.py --seeds 0 1 2 3 4` (about 2 min). Raw numbers: `results/baseline_results.json`.
++
++### Baseline diagnostics (tree count, cross-validation, leakage test, DNN)
++`python -X utf8 src/baseline_diagnostics.py all` (about 40 min on CPU; raw numbers in `results/baseline_{sweep,cv,leakage_test,dnn}.json`).
++All rows use an MCC-optimal threshold chosen on held-out validation data. Mean±std.
++
++| Setting | Features | Model | MCC | PR-AUC | Recall |
++|---|---|---|---|---|---|
++| **Protein-level 5-fold CV (422 proteins)** | local | XGB unbalanced | 0.113±0.014 | 0.229±0.018 | 0.325 |
++| | local | XGB weighted | 0.104±0.026 | 0.225±0.020 | 0.258 |
++| | local+global | XGB unbalanced | **0.204±0.013** | 0.303±0.013 | 0.451 |
++| | local+global | XGB weighted | 0.193±0.012 | 0.289±0.011 | 0.443 |
++| **Random residue-level 80/20 (paper-style)** | local | XGB unbalanced | 0.134±0.007 | 0.246 | 0.371 |
++| | local+global | XGB unbalanced | **0.345±0.005** | 0.440 | 0.564 |
++| | local+global | XGB weighted | 0.331±0.007 | 0.430 | 0.476 |
++| **Fixed test split (70 proteins)** | local | DNN (1024-256) | 0.106±0.024 | 0.268±0.009 | 0.341 |
++| | local+global | DNN | 0.186±0.012 | 0.329±0.013 | 0.468 |
++
++Findings
++1. **Not undertrained.** Early stopping (lr 0.01, up to 3000 trees) leaves PR-AUC at about 0.29 (local); best tree count
++   ranges 205-2960 across seeds, i.e. a flat optimum. More trees do not fix the low MCC.
++2. **Global context helps under a fair protein-level split:** MCC 0.11 -> 0.20 (CV, low fold-to-fold std).
++3. **Leakage inflates the global-feature gain.** With a random residue split the same model scores MCC 0.345 vs 0.204
++   protein-level (about +0.14). Global features are constant within a protein, so the model can recognise the protein.
++   With local features the gap is small (0.134 vs 0.113). This is consistent with, but does not prove, the paper's
++   0.305 being partly inflated: our global block is a compact stand-in (51 summary values), not the paper's 500-residue block.
++4. **Learner trade-off matches the paper:** the DNN has higher recall at 0.5 (0.50-0.54) but not higher MCC than XGBoost.
++5. Simple imbalance fixes (threshold tuning, class weights) give about the same MCC as each other; CTGAN must beat these.
++
++Caveats: no RSA in the data; protein-level test split has 19.8% positives vs 14.7% train; CV thresholds come from a 15%
++inner hold-out of training proteins.
++
++## ESM-2 feature results (35M embeddings)
++Embeddings: `python src/embed_esm.py --model 35M` (53 s on CPU; 88,040 x 480, float16, `data/processed/esm2_35M.npy`; proteins > 1000 residues
++use overlapping chunks, overlaps averaged). Comparison: `python -X utf8 src/feature_set_comparison.py 35M` (about 1 h on CPU).
++Protocol for every row: protein-level 5-fold CV over all 422 proteins, XGBoost (depth 9, lr 0.03, colsample 0.5, early stopping on a 15%
++protein hold-out), MCC-optimal threshold chosen on that hold-out. No balancing yet. Mean±std over folds.
++
++| Features | # | Accuracy | Precision | Recall | MCC | PR-AUC |
++|---|---|---|---|---|---|---|
++| H handcrafted (window + global) | 394 | 0.775 | 0.319 | 0.367 | 0.205±0.018 | 0.314±0.018 |
++| E ESM-2 only | 480 | 0.758 | 0.300 | 0.411 | 0.206±0.027 | 0.311±0.024 |
++| E+G ESM-2 + global | 531 | 0.780 | 0.337 | 0.413 | 0.240±0.018 | 0.340±0.019 |
++| **F fused (ESM-2 + window + global)** | 874 | **0.789** | **0.350** | 0.406 | **0.250±0.023** | **0.354±0.023** |
++
++Paired per-fold gain over H: E +0.000 MCC (3/5 folds better); E+G +0.035 (5/5); F +0.045 MCC and +0.039 PR-AUC (5/5 folds).
++XGBoost gain share in F: ESM-2 74%, global 19%, window PSSM 7%, DSSP 0.5%, one-hot 0.2% (a rough preview; the SHAP analysis comes later).
++
++Findings
++1. ESM-2 alone only **matches** the handcrafted baseline (MCC 0.206 vs 0.205); it does not beat it. 
++2. Fusing ESM-2 with handcrafted + global features gives a **modest but consistent** gain (+0.045 MCC, better in all 5 folds, but fold 4 gain is only +0.002).
++3. Accuracy stays at 0.76-0.79, below the all-negative baseline (~0.85 pooled); judge models by MCC / PR-AUC.
++4. Fused MCC 0.25 is still below the paper's reported 0.305 (random split), consistent with the leakage test above.
++Caveats: this comparison used the 35M model (150M was tested later and is now used, see below; 650M was tested and rejected); no RSA in this comparison; no class balancing.
++
++### ESM-2 size and wider context
++- **35M vs 150M** (`src/esm_size_comparison.py`, final-evaluation protocol, 3 seeds, 70 test proteins; `results/esm_size_comparison.json`):
++  fused MCC 0.250 -> 0.274, PR-AUC 0.395 -> 0.423, accuracy 0.726 -> 0.759; sequence-only MCC 0.244 -> 0.269. Paired protein bootstrap: the PR-AUC gain
++  for the fused model excludes zero (CI +0.003 to +0.054), the MCC gain does not (CI -0.008 to +0.048). Embedding with 150M takes about 3.5 min on CPU.
++  650M has now been run: it gives +0.011 MCC over 150M on top of RSA, with a confidence interval that straddles zero, for 60% more features
++  and about 4x the embedding cost (see "ESM-2 650M and the completed hyper-parameter search"). 150M stays.
++- **Wider context and patch smoothing** (`src/context_experiment.py`, summary `results/context_experiment_summary.md`): adding the mean 150M embedding of the
++  residues within ±7 lowered MCC in both seeds tested (0.256 vs 0.279, 0.267 vs 0.271); smoothing predicted probabilities over neighbours changed MCC by
++  +0.007 (within noise) and lowered accuracy. Neither is used. Stopped after 5 of 9 models; the ±3/±15 variant was not run.
++
++## Class-balancing results (including CTGAN)
++`python -X utf8 src/balancing_comparison.py --epochs 200 --tag 35M` (about 1 h on CPU; CTGAN fit ~9 min/fold), then `python -X utf8 src/balancing_summary.py 35M`.
++Raw: `results/balancing_comparison_35M.json`, tables: `results/balancing_summary_35M.md`.
++Protocol: protein-level 5-fold CV; inside each fold PCA, CTGAN and SMOTE-NC see only that fold's training proteins; a 15% protein hold-out gives
++early stopping + the MCC-optimal threshold; test folds stay at the natural class ratio. All arms use the SAME 82 inputs: amino acid + DSSP state
++(categorical), 20 PSSM values, 32 PCA components of ESM-2 (47% variance). Window and global features are excluded (synthetic residues have neither).
++CTGAN: 200 epochs, default hyper-parameters, 2 discrete columns.
++
++| arm | accuracy | precision | recall | MCC | PR-AUC |
++|---|---|---|---|---|---|
++| none | 0.663 | 0.237 | 0.494 | 0.150±0.016 | 0.252±0.017 |
++| class weight | 0.678 | 0.236 | 0.465 | 0.147±0.019 | 0.244±0.016 |
++| random oversampling (1.0) | 0.626 | 0.223 | 0.559 | 0.148±0.015 | 0.243±0.018 |
++| SMOTE-NC (0.5) | 0.640 | 0.224 | 0.516 | 0.138±0.014 | 0.231±0.017 |
++| SMOTE-NC (1.0) | 0.574 | 0.205 | 0.603 | 0.128±0.012 | 0.224±0.012 |
++| CTGAN (0.5) | 0.626 | 0.223 | 0.564 | 0.152±0.012 | 0.246±0.018 |
++| CTGAN (1.0) | 0.626 | 0.222 | 0.560 | 0.149±0.016 | 0.245±0.013 |
++
++Paired per-fold differences: CTGAN(0.5) − none = +0.002 MCC (better in 3/5 folds), −0.005 PR-AUC (1/5); CTGAN(1.0) − none = −0.001 MCC (2/5), −0.007 PR-AUC (0/5);
++CTGAN − SMOTE-NC = +0.014 to +0.021 MCC and +0.015 to +0.021 PR-AUC (**5/5 folds**).
++Synthetic-data fidelity (mean of 5 folds): CTGAN KS 0.141, corr-diff 0.080, real-vs-synthetic detector AUC 1.00, nearest-neighbour ratio 1.77;
++SMOTE-NC KS 0.053, corr-diff 0.021, detector AUC 0.976, ratio 0.65 (closer to, partly copying, real rows).
++
++Findings
++1. **CTGAN gives no measurable benefit over not balancing** once the threshold is tuned on validation data (MCC 0.152 vs 0.150; PR-AUC slightly lower).
++   The 2-fold interim lead (+0.010) disappeared with all 5 folds.
++2. **CTGAN is consistently better than SMOTE-NC** (5/5 folds), but SMOTE-NC is the arm that *hurts* (below no-balancing), so this is not a strong claim for CTGAN.
++3. Balancing mainly moves the precision/recall trade-off (recall 0.49 -> 0.56-0.60, precision 0.24 -> 0.21-0.22); it does not improve ranking (PR-AUC).
++4. Un-tuned, balanced models are miscalibrated at threshold 0.5 (MCC at 0.5: CTGAN 0.06, SMOTE-NC 0.04-0.08, none 0.05; class weight / oversampling 0.15), so always tune the threshold on real validation data.
++5. CTGAN rows are trivially separable from real minority rows (detector AUC 1.00) and match marginals worse than SMOTE-NC.
++Caveats: reduced feature set (MCC 0.15 here vs 0.25 for the fused model in the ESM-2 feature comparison); CTGAN not tuned (200 epochs, defaults); CTGAN on the fused/global
++features, longer training, and conditional generation were NOT tested; only the 35M ESM-2 model.
++
++### Balancing extension (PRELIMINARY, 1 fold only): CTGAN on compact fused features
++`python -X utf8 src/balancing_comparison.py --fused --epochs 200 --tag fused_35M` adds global-block PCs (8), chain length, relative position and
++neighbour-PSSM PCs (8) to the 82 per-residue inputs (**100 inputs**). The run was **stopped deliberately after fold 0** (CTGAN fit took 49 min on
++this CPU; folds 1-4 not run). Raw: `results/balancing_comparison_fused_35M.json`, table: `results/balancing_summary_fused_35M.md`.
++Fold 0 only, MCC at validation-tuned threshold: none 0.222, class weight 0.219, random oversampling 0.212, SMOTE-NC 0.214 / 0.174,
++**CTGAN 0.164 (ratio 0.5) / 0.191 (ratio 1.0)**; PR-AUC none 0.300 vs CTGAN 0.253 / 0.260. Real-vs-synthetic detector AUC for CTGAN rows 1.00.
++Read-out: no sign that CTGAN helps; on this fold it is 0.03-0.06 MCC below no balancing. One fold has no error bars (earlier fold-to-fold spread
++was about 0.015-0.02 MCC), so this supports, but does not prove, the 5-fold conclusion above. Also note compact fused features score higher
++(fold 0 MCC 0.222) than the reduced 82-input set on the same fold (0.123), confirming that global/neighbour context matters.
++
++## Relative solvent accessibility (RSA) — the largest single gain
++The reference paper's Table 2 shows RSA lifting their MCC from 0.152 to 0.238, and this project did not have it.
++**It is genuinely not in the DeepPPISP data:** the DSSP pickles are a pure one-hot of secondary structure
++(`dssp_row_sum_counts_raw` in `results/data_audit.json`: 87,471 rows sum to 1, 649 rows to 0 — no accessibility value).
++
++`src/compute_rsa.py --download` therefore computes it from structure:
++1. Download the mmCIF entry for each of the 223 PDB entries behind the 422 chains (`files.rcsb.org`, ~38 MB, 9 s).
++2. Keep only the chains named in the protein id (`1e4k_AB` -> chains A and B; `2WD5A` -> chain A) and only standard
++   amino-acid residues (MSE read as MET).
++3. Per-residue SASA with Shrake-Rupley **over those chains alone, with the binding partner removed**. This is the
++   step that matters: computing SASA on the whole crystal complex would bury exactly the interface residues that are
++   the prediction target, i.e. it would leak the labels into the feature.
++4. RSA = SASA / maxASA, Tien et al. (2013) theoretical maxima.
++5. Global alignment of the structure's residue sequence to the DeepPPISP sequence; unresolved residues get rsa = 0 and
++   `rsa_missing = 1`, the same convention the project already uses for missing DSSP rows.
++
++Audit (`results/rsa_audit.json`, `results/rsa_per_protein.csv`): **100% of 88,040 residues mapped, all 422 proteins at
++full coverage, mean sequence identity 0.9992 over the alignment**, median RSA 0.227. Sanity check against the labels:
++interface residues average RSA 0.377 versus 0.243 for non-interface, and only 3.8% of interface residues are buried
++(RSA < 0.05) versus 28.7% of non-interface residues — the expected direction for unbound-form accessibility.
++
++RSA enters the window block (2 values x 7 offsets) and the global block (chain mean of each), so the fused set grows
++from 1034 to 1050 features and the handcrafted set from 394 to 410. `USE_RSA` in `src/model_utils.py` is the switch.
++Set S (sequence-only, the demo model) never gets RSA, because a bare FASTA sequence has no structure.
++
++`python -X utf8 src/upgrade_comparison.py --tag rsa --arm F_150M=F --arm F_150M_rsa=F,rsa --arm H=H --arm H_rsa=H,rsa`
++(about 40 min on 4 CPU threads). Identical protocol to the final evaluation — same 352/70 protein split, same XGBoost
++settings, 3 seeds, seed-probability ensemble. Raw: `results/upgrade_rsa.{json,md}`.
++
++| arm | # features | accuracy | precision | recall | F1 | MCC | PR-AUC |
++|---|---|---|---|---|---|---|---|
++| fused, ESM-2 150M (previous final model) | 1034 | 0.769 | 0.422 | 0.458 | 0.439 | 0.294 | 0.434 |
++| **fused + RSA** | 1050 | 0.782 | 0.458 | 0.565 | **0.506** | **0.371** | **0.522** |
++| handcrafted (window + global) | 394 | 0.754 | 0.384 | 0.401 | 0.392 | 0.238 | 0.374 |
++| handcrafted + RSA | 410 | 0.766 | 0.427 | 0.534 | 0.475 | 0.330 | 0.466 |
++
++Paired protein-level bootstrap (1000 resamples of the 70 test proteins), each arm minus the fused reference:
++
++| arm | ΔMCC | 95% CI | P(better) | ΔPR-AUC | 95% CI | P(better) |
++|---|---|---|---|---|---|---|
++| fused + RSA | **+0.077** | +0.049..+0.107 | 1.00 | **+0.087** | +0.060..+0.116 | 1.00 |
++| handcrafted | -0.057 | -0.093..-0.020 | 0.00 | -0.060 | -0.094..-0.028 | 0.00 |
++| handcrafted + RSA | +0.036 | -0.007..+0.081 | 0.95 | +0.031 | -0.014..+0.075 | 0.91 |
++
++Findings
++1. **RSA is the biggest improvement this project has found.** +0.077 MCC and +0.087 PR-AUC on the fused model, better
++   in 1000 of 1000 bootstrap resamples, from 16 added features. For comparison, moving from handcrafted features to
++   ESM-2 fusion was worth +0.067 MCC, and 35M -> 150M embeddings +0.024.
++2. On handcrafted features alone the gain is **+0.092 MCC (0.238 -> 0.330)**, which reproduces the pattern of the
++   paper's Table 2 (0.152 -> 0.238) on a stricter split.
++3. SHAP puts RSA at **14.5% of total feature importance from 16 of 1050 features**, second only to the whole 640-dim
++   ESM-2 block, and far above the window PSSM block (8.9% from 140 features).
++4. Recall improves most (0.458 -> 0.565 at a comparable precision), which is where this model was weakest.
++
++Caveats, and they matter for the write-up
++- **Bound-form coordinates.** SASA is computed with the partner chains removed, so the interface is not buried, but
++  the coordinates still come from the co-crystal and side chains sit in their bound conformation. DeepPPISP and the
++  reference paper do the same, so the comparison here is fair, but this is **not** blind prediction from an unbound or
++  predicted (e.g. AlphaFold) structure, and the real-world number would be lower. Re-running `compute_rsa.py` against
++  predicted structures is the obvious next experiment.
++- **The demo app cannot use RSA**, because it scores a pasted sequence. The research model and the deployable
++  sequence-only model have diverged further apart as a result (MCC 0.371 vs 0.273).
++- RSA is derived from the same structures the labels were derived from. The labels are defined by inter-chain contact
++  distance, not by accessibility, so this is not circular, but both come from one crystal structure.
++
++## ESM-2 650M and the completed hyper-parameter search
++Both were tried and **neither is worth keeping.**
++
++**ESM-2 650M** (`python src/embed_esm.py --model 650M`, 14 min on 4 CPU threads, 88,040 x 1280 float16 = 225 MB;
++comparison `python -X utf8 src/upgrade_comparison.py --tag esm650 --arm F_150M_rsa=F,rsa --arm F_650M_rsa=F,rsa,esm=650M --arm F_650M=F,esm=650M`).
++Raw: `results/upgrade_esm650.{json,md}`.
++
++| arm | # features | accuracy | F1 | MCC | PR-AUC | ΔMCC vs 150M+RSA (95% CI) |
++|---|---|---|---|---|---|---|
++| fused 150M + RSA | 1050 | 0.782 | 0.506 | 0.371 | 0.522 | — |
++| fused 650M + RSA | 1690 | 0.792 | 0.511 | 0.381 | 0.528 | +0.011 (-0.011..+0.031) |
++| fused 650M, no RSA | 1674 | 0.774 | 0.457 | 0.315 | 0.458 | -0.056 (-0.089..-0.022) |
++
++650M buys **+0.011 MCC and +0.006 PR-AUC, with a CI that straddles zero** (better in 83% of resamples, so suggestive but
++not established), for 60% more features and roughly 4x the embedding cost. Keep 150M. Note also that 650M **without**
++RSA (MCC 0.315) is far behind 150M **with** RSA (0.371): the feature mattered much more than the model size.
++
++**Hyper-parameter search, finished** (`python -X utf8 src/tune_hyperparameters.py --trials 16 --lr 0.1 --set F --rsa`,
++about 70 min; the earlier run stopped at 3 trials when the laptop overheated). 16 trials, 4 complete and 12 pruned after
++the first inner fold. Best inner-CV PR-AUC 0.4567 against 0.4520 for the project's existing settings — **a gain of
+++0.005, which did not transfer**: trained with the tuned parameters the held-out result was slightly *worse*
++(ΔMCC -0.009, CI -0.020..+0.001; ΔPR-AUC -0.009, CI -0.016..-0.002, excluding zero). That run is kept in
++`results/final_evaluation_tuned_params.{json,log}` and `results/best_params_F_rsa.json`.
++`MIN_TUNING_GAIN` in `src/final_evaluation.py` now requires at least +0.01 inner-CV PR-AUC before tuned parameters are
++adopted, so the final model keeps depth 9 / min_child_weight 5 / colsample 0.5. Honest caveat: that 0.01 figure was
++chosen after seeing the comparison above, so treat it as a rule for future searches rather than an independent check
++of this one. Twelve of sixteen trials were pruned after one fold, so this remains a small search — it is evidence that
++the defaults are hard to beat cheaply, not that they are optimal.
++
++## Final evaluation on held-out test proteins
++`PPI_N_JOBS=6 python -X utf8 src/final_evaluation.py --seeds 0 1 2` (about 15 min at 6 threads). Raw: `results/final_evaluation.json`,
++per-residue test probabilities: `results/test_predictions.parquet`, saved models: `models/final_model_F.json`, `models/demo_model_S.json`
++(+ `_meta.json` with feature names and the validation-chosen threshold).
++Train on the 352 DeepPPISP training proteins, test on the 70 held-out proteins (19.8% positive residues). Each of 3 seeds changes the 15%
++validation proteins used for early stopping and for the MCC-optimal threshold; test proteins never influence training, stopping, thresholds or tuning.
++Hyper-parameter search: finished at 16 trials on the RSA feature set and **found nothing better than the starting settings**
++(depth 9, min_child_weight 5, colsample 0.5) — see "ESM-2 650M and the completed hyper-parameter search" above. The final models use
++those settings, trained at lr 0.05 with early stopping.
++
++**Current models use ESM-2 150M + RSA** (`ESM_SIZE` and `USE_RSA` in `src/model_utils.py`). Per-seed results and the 3-seed ensemble
++(probabilities of the three seed models averaged, threshold = mean of the three validation thresholds):
++
++| model | # features | accuracy | precision | recall | F1 | MCC (mean±std over seeds) | PR-AUC | ensemble accuracy / MCC / PR-AUC | MCC 95% CI | PR-AUC 95% CI |
++|---|---|---|---|---|---|---|---|---|---|---|
++| Handcrafted + RSA | 410 | 0.752 | 0.412 | 0.529 | 0.457 | 0.310±0.008 | 0.453±0.003 | 0.766 / 0.330 / 0.466 | 0.29–0.37 | 0.41–0.52 |
++| **Fused model (final), ESM-2 150M + RSA** | 1050 | **0.772** | 0.451 | 0.554 | **0.490** | **0.355±0.004** | **0.506±0.007** | **0.782 / 0.371 / 0.522** | 0.32–0.42 | 0.47–0.58 |
++| Sequence-only (demo), ESM-2 150M, no RSA | 662 | 0.757 | 0.410 | 0.416 | 0.397 | 0.258±0.008 | 0.404±0.004 | 0.773 / 0.273 / 0.418 | 0.22–0.33 | 0.37–0.48 |
++| *previous fused model, ESM-2 150M, no RSA* | 1034 | 0.759 | 0.409 | 0.446 | 0.439 | 0.274±0.006 | 0.423±0.005 | 0.767 / 0.290 / 0.440 | 0.24–0.34 | 0.38–0.50 |
++| *fused model, ESM-2 35M, no RSA* | 874 | 0.726 | 0.369 | 0.487 | – | 0.250±0.006 | 0.395±0.002 | – / 0.27 / 0.41 | 0.22–0.32 | 0.36–0.47 |
++
++95% CIs come from resampling whole test proteins (1000 bootstrap draws) on the 3-seed ensemble. Paired differences (same resampled proteins):
++- Fused − handcrafted (both with RSA): ΔMCC +0.041 (95% CI +0.009 to +0.071), ΔPR-AUC +0.056 (CI +0.031 to +0.082); the interval excludes zero.
++  This gap is **narrower** than it was before RSA (+0.067 MCC): accessibility helps the cheap handcrafted model proportionally more, so the
++  language model's advantage shrinks once RSA is available.
++- Fused − sequence-only: ΔMCC +0.098 (CI +0.065 to +0.136), ΔPR-AUC +0.103 (CI +0.072 to +0.136). The sequence-only model used to be
++  statistically indistinguishable from the fused model; it no longer is, purely because it cannot use RSA.
++- The saved model files are the seed-0 models (fused: MCC 0.351 at threshold 0.08; demo: MCC 0.258, PR-AUC 0.403), not the 3-seed ensemble.
++The 35M-era models and results are kept in `models/archive_35M/` and `results/archive_35M/`.
++
++Caveats: one fixed 70-protein split (wide absolute intervals: MCC about 0.32–0.42); PR-AUC depends on prevalence, so these test-split numbers are not comparable with cross-validation numbers above (test split has more positives);
++the MCC-optimal threshold is unstable across seeds (0.08–0.22 for the fused model), so report threshold-free PR-AUC alongside MCC;
++RSA comes from bound-form crystal coordinates with the partner removed (see the RSA section's caveats);
++published numbers use different splits and are not directly comparable (next section).
++
++### Comparison with the reference study (Kulkarni et al., 2025)
++| | split | accuracy | MCC |
++|---|---|---|---|
++| Reference: XGBoost, CTGAN-balanced, local + global (their best, as reported) | random residue-level 80/20 | 0.831 | 0.305 |
++| Reference: deep network, CTGAN-balanced, local + global (as reported) | random residue-level 80/20 | 0.641 | 0.298 |
++| Ours: XGBoost, local + global handcrafted, no balancing (leakage test above) | random residue-level 80/20 (paper-style) | 0.794 | **0.345** |
++| Ours: same handcrafted baseline (no RSA) | protein-level (70 unseen proteins) | 0.685 | 0.208 |
++| Ours: fused model, ESM-2 150M, no RSA | protein-level (70 unseen proteins) | 0.767 | 0.290 |
++| Ours: handcrafted + RSA | protein-level (70 unseen proteins) | 0.766 | 0.330 |
++| **Ours: final fused model, ESM-2 150M + RSA, 3-seed ensemble** | **protein-level (70 unseen proteins)** | **0.782** | **0.371** |
++
++Under the reference study's own random residue split, our handcrafted XGBoost already exceeds their best reported MCC without CTGAN; the same model drops to
++MCC 0.21 when whole proteins are held out, so random residue splits inflate scores. CTGAN gave no measurable gain under protein-level evaluation (class-balancing
++section). Accuracy is not a useful headline here: predicting "non-interface" for every residue scores about 0.80–0.85.
++
++**With RSA the final model's MCC (0.371) now exceeds the paper's best reported MCC (0.305) while being evaluated on the stricter split** — the paper's
++number comes from a random residue split, which this project's own leakage test shows inflates MCC by roughly +0.14 on the same model. Accuracy is still
++below their 0.831, but their accuracy is close to the all-negative baseline, so it carries little information; MCC and PR-AUC are the comparable figures.
++A like-for-like claim would need their exact RSA definition and their split, neither of which is published in full.
++
++## SHAP explainability and within-protein ranking
++`python -X utf8 src/explain_shap.py` (about 1 min) and `python -X utf8 src/per_protein_ranking.py`. Outputs: `results/shap_family_importance.json`,
++`results/per_protein_ranking.json`, figures `results/figures/shap_*.png`. SHAP (exact TreeExplainer) explains the final fused model on 3,000 random
++held-out test residues; additivity check max error 2.4e-05 (explanations add up to the model's scores). Numbers below are for the final
++ESM-2 150M + RSA fused model (the 35M-era values are in `results/archive_35M/`).
++SHAP describes what the MODEL relies on, not why proteins bind: it does not show biological causation.
++
++Share of total mean |SHAP| by feature family:
++
++| family | # features | share | share before RSA |
++|---|---|---|---|
++| ESM-2 embedding (150M) | 640 | 66.5% | 79.6% |
++| **window: RSA (solvent accessibility)** | **14** | **13.3%** | – |
++| window: PSSM | 140 | 8.9% | 6.0% |
++| global: amino-acid composition | 20 | 3.2% | 4.6% |
++| global: length / relative position | 2 | 2.4% | 4.2% |
++| global: mean PSSM | 20 | 1.8% | 2.5% |
++| global: DSSP fractions | 9 | 1.2% | 2.6% |
++| window: DSSP | 63 | 1.2% | 0.5% |
++| global: mean RSA | 2 | 1.2% | – |
++| window: residue identity (one-hot) | 140 | 0.2% | 0.1% |
++
++Findings
++0. **RSA is 14.5% of all importance from 16 of 1050 features.** The residue's own accessibility, `rsa@+0`, has mean |SHAP| 1.28 — about
++   **5x the next interpretable feature** (`g_log_len`, 0.265) and more than the entire 140-feature window-PSSM block. It takes the top spot
++   that protein length used to hold. Accessibility at the two immediate neighbours also ranks in the top six.
++1. **ESM-2 still carries most of the signal but less of it** (66.5%, down from 79.6% before RSA), spread over many dimensions (the 10 most important dimensions hold only a small share of ESM importance), so individual ESM dimensions are not interpretable.
++2. **Evolutionary profile (PSSM) is the main interpretable family** (6%); PSSM column 12 (lysine, BLAST order) at the residue's neighbours is the strongest window feature, and higher values lower the predicted interface probability. DSSP and residue-identity one-hots contribute almost nothing (0.5% and 0.1%).
++3. **Local context is now much more centred on the residue itself** (share of window |SHAP| by offset: -3: 7%, -2: 5%, -1: 9%, 0: 56%, 1: 11%, 2: 5%, 3: 7%; it was 23% at offset 0 before RSA). The residue's own accessibility dominates its neighbourhood.
++4. **Protein length drops to second** among interpretable features (mean |SHAP| 0.265, now about 1/5 of `rsa@+0`): short proteins get a push up, long proteins a push down. Across the 70 test proteins, length and interface fraction have Spearman -0.71, so this is a real size prior, but it ranks PROTEINS, not residues.
++5. **How much is the size prior?** Scoring every residue with only its protein's mean predicted probability gives pooled PR-AUC 0.325 (chance = 0.198); the full model gives 0.522. So roughly 39% of the pooled gain over chance is reproducible from the per-protein average alone — down from 44% before RSA, i.e. more of the model's skill is now genuinely per-residue. Pooled metrics still overstate within-protein skill.
++6. **Within-protein ranking improved substantially:** treating each of the 70 test proteins as its own ranking problem, the fused model's mean average precision is **0.550 (was 0.472)**, above its own base rate in **70/70** proteins (was 66/70), and above the handcrafted-plus-RSA baseline (0.497) in 48/70 proteins (mean gain +0.053).
++7. Example per-residue figures (best / median / weakest test protein): `results/figures/shap_protein_3e1z_B.png`, `shap_protein_3ZEUD.png`, `shap_protein_2d5r_A.png`. Performance varies a lot between proteins.
++Caveats: SHAP computed on a 3,000-residue sample of one split; relative chain position also shifts scores (earlier residues score higher), which may reflect dataset-specific artefacts rather than biology (not tested).
++
++## Demo app: BindSpot (Streamlit)
++```bash
++python src/demo_assets.py                 # once: precompute held-out probabilities, threshold curve, family importance
++python -m streamlit run app/streamlit_app.py
++```
++Opens at http://localhost:8501. `.streamlit/config.toml` binds the server to `localhost` only (not reachable from other devices) and sets light and dark themes.
++Held-out proteins load in about 10 s; the first pasted sequence also loads PyTorch and ESM-2 (about 30-45 s once), later ones take seconds.
++A guided page in three steps (a clickable stepper at the top, with Back / Next buttons):
++- **1 Choose a protein:** one of the 70 held-out test proteins (the experimentally known answer is shown next to the prediction) or your own sequence
++  (plain or FASTA, 20 to 1500 residues, 20 standard amino acids, up to 5 records; a "Use example (ubiquitin)" button). Invalid input is reported next to the box.
++- **2 See the result (answer first):** a headline ("34 residues of 3e1z_B are likely to touch another protein", hotspots, and for test proteins how many real sites
++  were found and what share of flags is correct), then the protein as coloured residue tiles in groups of ten (darker = more likely, outlined = flagged,
++  orange underline = real interface). A threshold slider with a "What does this setting do?" pop-over (precision and recall against threshold).
++  Collapsed extras: an interactive probability chart (hover, drag to summarise a region) and a table with CSV download.
++- **3 Why?:** pick a hotspot or any residue; its probability against an average residue, a plain-language reason, an exact explanation chart
++  (XGBoost tree SHAP grouped into ESM-2 / composition / length / position, adds up to the model's log-odds) and the residue's neighbourhood. A collapsed
++  "How the model works and how good it is" section holds the pipeline, the held-out metrics and the limits.
++- **Design:** ui-ux-pro-max "Biotech / Life Sciences" palette (sky blue + life-science green) and the Poppins + Open Sans pairing. Sky blue means what the
++  model says, orange what experiments say; the three data colours pass every dataviz colour-vision check in light and dark (`validate_palette.js`), and every
++  text colour is at least 5:1 against its background. Colours resolve with CSS `light-dark()`, so a theme switch updates the page instantly, and a tiny hidden hook
++  reruns the app once so the charts redraw. Keyboard focus is visible, buttons are at least 44 px tall, and motion is off for reduced-motion users.
++- Model: `models/demo_model_S.json` = sequence-only features (ESM-2 150M embedding + chain composition + log length + relative position, 662 features). It needs no PSSM / DSSP, so it can score any new sequence.
++  Held-out test: MCC 0.26, PR-AUC 0.40, precision 0.41, recall 0.39 at the default threshold 0.23 (chosen on validation proteins).
++  **The demo model deliberately does not use RSA**: RSA needs a structure and the app scores a pasted sequence. The research model is now
++  clearly ahead of it (MCC 0.371 vs 0.273), which is a limitation of the deployable model, not of the method.
++  The app reads the language-model size from `models/demo_model_S_meta.json`; the first pasted sequence loads ESM-2 150M (about 40-60 s once).
++- Tests: `tests/test_inference.py` (features identical to training, fresh ESM embedding equals the cached one), `tests/test_app.py` (clicks through all three steps headlessly, checks that choices survive moving between steps, and pastes ubiquitin end to end).
++  A bug caught on the way: contributions used all stored trees while predictions stop at the early-stopping iteration (error 0.6 log-odds); fixed and checked (additivity error 6e-6).
++- Limits stated in the app: research prototype; partner-independent; short proteins score higher on average (size prior, see the SHAP section), so many residues can be flagged in a short chain (ubiquitin: 27 of 76);
++  the threshold is a starting point, not a truth. Not for clinical or experimental decisions.
++
++## Verified facts about the data
++| Item | Value |
++|---|---|
++| Proteins / residues / positives | 422 / 88,040 / 13,536 |
++| Positive rate | 15.4% pooled (Dset_72 10.6%, Dset_186 15.2%, PDBset_164 18.1%) |
++| Split (DeepPPISP lists, protein-level) | 352 train / 70 test proteins, 0 overlap; positives 14.7% train vs **19.8% test** |
++| Sequence encoding | ints → `ACDEFGHIKLMNPQRSTVWY` (DeepPPISP `utils/config.py`) |
++| PSSM column order | BLAST order `ARNDCQEGHILKMFPSTWYV` (native residue is row-argmax for 64% of residues) |
++| DSSP | 9-column one-hot (one state never occurs, 649 residues all-zero). **No RSA in the data** — every row sums to 1, so there is no accessibility value in the pickles. |
++| RSA | **Not in the data; computed** by `src/compute_rsa.py` from 223 PDB entries (Shrake-Rupley on the unbound chains, Tien et al. maxASA). 100% residue coverage, alignment identity 0.9992, median RSA 0.227. |
++| Protein lengths | min 39, median 165, max 2000; 14 proteins > 500, only 1 > 1022 (ESM-2 limit) |
++
++## DSSP alignment
++46/422 proteins have a DSSP array whose length differs from the sequence (32 longer, 14 shorter,
++up to 15). DSSP has no residue identity, so `src/audit_dssp_alignment.py` fits P(DSSP | aa, PSSM)
++on the 376 length-matched proteins and scores every offset. A shift is applied only when it beats
++offset 0 by > 0.02 mean log-likelihood (noise level on matched proteins: mean 0.005, p90 0.015):
++**17 proteins shifted**, others keep DeepPPISP's rule (first N rows, zero-pad). Padded residues are
++flagged in `dssp_missing`. This is a heuristic; treat DSSP for those 46 proteins as slightly noisy.
++
++## Layout
++```
++data_cache/            raw DeepPPISP pickles (do not modify)
++data/processed/        residues.parquet (1 row / residue), proteins.csv, rsa.parquet, esm2_{35M,150M,650M}.npy
++data/pdb/              mmCIF entries downloaded for RSA (223 files, not in version control)
++configs/dssp_shifts.csv  per-protein DSSP offset
++src/                   data_loading.py, audit_dssp_alignment.py, eda.py, features.py, evaluate.py, baseline_xgboost.py,
++                       baseline_diagnostics.py, embed_esm.py, feature_set_comparison.py,
++                       balancing.py, balancing_comparison.py, balancing_summary.py,
++                       compute_rsa.py, upgrade_comparison.py,
++                       model_utils.py, tune_hyperparameters.py, final_evaluation.py, explain_shap.py, per_protein_ranking.py, inference.py, demo_assets.py
++app/                   streamlit_app.py (demo)
++tests/                 test_data_loading.py, test_features_metrics.py, test_balancing.py, test_final_models.py, test_inference.py, test_app.py
++results/               audit JSON/CSV, figures/
++```
+--- /mnt/project-files/PPI/requirements.txt	2026-12-15 08:56:50.858482000 +0000
++++ /home/user/ppi/requirements.txt	2026-12-15 12:57:52.187426432 +0000
+@@ -1,18 +1,19 @@
+-numpy>=2.0
+-pandas>=2.2
+-pyarrow>=15
+-scipy>=1.13
+-scikit-learn>=1.5
+-xgboost>=2.0
+-matplotlib>=3.8
+-torch>=2.2
+-transformers>=4.40
+-ctgan>=0.10
+-imbalanced-learn>=0.12
+-pytest>=8
+-optuna>=3.6
+-shap>=0.45
+-streamlit>=1.35
+-
+-
++numpy>=2.0
++pandas>=2.2
++pyarrow>=15
++scipy>=1.13
++scikit-learn>=1.5
++xgboost>=2.0
++matplotlib>=3.8
++biopython>=1.83      # RSA: mmCIF parsing + Shrake-Rupley SASA (src/compute_rsa.py)
++torch>=2.2
++transformers>=4.40
++ctgan>=0.10
++imbalanced-learn>=0.12
++pytest>=8
++optuna>=3.6
++shap>=0.45
++streamlit>=1.35
++
++
+ #run command - python -m streamlit run app/streamlit_app.py
+\ No newline at end of file

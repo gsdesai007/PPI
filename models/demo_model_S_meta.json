@@ -668,6 +668,7 @@
   ],
   "esm_model": "facebook/esm2_t30_150M_UR50D",
   "esm_size": "150M",
+  "use_rsa": false,
   "esm_dim": 640,
   "context_halves": [],
   "params": {
@@ -680,18 +681,18 @@
     "gamma": 0.0,
     "spw": "none"
   },
-  "best_iteration": 399,
-  "threshold": 0.13999999999999999,
+  "best_iteration": 188,
+  "threshold": 0.22999999999999998,
   "seed": 0,
   "trained_on": "352 DeepPPISP training proteins (85% fit / 15% early-stopping + threshold)",
   "test_metrics_at_threshold": {
-    "threshold": 0.13999999999999999,
-    "accuracy": 0.7345432957340344,
-    "precision": 0.3774570024570025,
-    "recall": 0.5270154373927959,
-    "f1": 0.43987115246957764,
-    "mcc": 0.27861314226084133,
-    "roc_auc": 0.7294901377199459,
-    "pr_auc": 0.4132573752378921
+    "threshold": 0.22999999999999998,
+    "accuracy": 0.7700788737172419,
+    "precision": 0.41327231121281466,
+    "recall": 0.387221269296741,
+    "f1": 0.3998228912995351,
+    "mcc": 0.2580204099526036,
+    "roc_auc": 0.7214355600236971,
+    "pr_auc": 0.4025351001105347
   }
 }

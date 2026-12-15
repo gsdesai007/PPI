@@ -23,7 +23,9 @@ def test_saved_models_match_their_metadata():
     for name in ("final_model_F", "demo_model_S"):
         meta = json.loads((M / f"{name}_meta.json").read_text(encoding="utf-8"))
         d, k = meta.get("esm_dim", 480), len(meta.get("context_halves", []))
-        expected = {"F": d * (1 + k) + 343 + 51, "S": d * (1 + k) + 22}[meta["feature_set"]]    # window 7x49, global 51
+        per = 51 if meta.get("use_rsa", False) else 49        # per-residue width: +RSA and its missing flag
+        # window = 7 * per, global = per + log length + relative position; S is sequence-only (no RSA)
+        expected = {"F": d * (1 + k) + 7 * per + per + 2, "S": d * (1 + k) + 22}[meta["feature_set"]]
         assert meta["n_features"] == expected == len(meta["feature_names"]) == len(set(meta["feature_names"]))
         assert 0.0 < meta["threshold"] < 1.0
         m = xgb.XGBClassifier()
@@ -39,7 +41,7 @@ def test_final_model_reproduces_reported_test_mcc():
     meta = json.loads((M / "final_model_F_meta.json").read_text(encoding="utf-8"))
     m = xgb.XGBClassifier()
     m.load_model(str(M / "final_model_F.json"))
-    _, sets, y, _, is_train = load_sets(meta.get("esm_size", "35M"), tuple(meta.get("context_halves", ())))
+    _, sets, y, _, is_train = load_sets(meta.get("esm_size", "35M"), tuple(meta.get("context_halves", ())), meta.get("use_rsa", False))
     p = m.predict_proba(sets["F"][~is_train])[:, 1]
     mcc = matthews_corrcoef(y[~is_train], (p >= meta["threshold"]).astype(int))
     assert mcc == pytest.approx(meta["test_metrics_at_threshold"]["mcc"], abs=1e-4)

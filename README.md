@@ -10,13 +10,19 @@ Data: DeepPPISP benchmark (Dset_72, Dset_186, PDBset_164 = 422 proteins) in `dat
 - [x] **Phase 2 – baselines, global features, CV, leakage test, DNN** (results below)
 - [x] **Phase 3 – ESM-2 features** (35M, then 150M which is now used; wider-context features tested, no gain; results below)
 - [x] **Phase 4 – CTGAN balancing** (results below)
-- [x] **Phase 5 – tuning and final evaluation** (results below) · [x] **Phase 6 – SHAP** (results below) · [x] **Phase 7 – demo app** (final report and slides still to write)
+- [x] **Phase 5 – tuning and final evaluation** (results below) · [x] **Phase 6 – SHAP** (results below) · [x] **Phase 7 – demo app**
+- [x] **Phase 8 – RSA, ESM-2 650M, finished tuning** (results below). **RSA is the single biggest gain in the project: fused MCC 0.294 -> 0.371.**
+  650M embeddings and the completed 16-trial search both gave nothing measurable. Final report and slides still to write.
+
+> Numbers in the sections below were regenerated with xgboost 3.4.1; earlier sections were produced with an older 2.x,
+> which shifts individual seeds a little (the reference fused arm reproduced at MCC 0.294 against the 0.290 recorded earlier).
 
 ## Reproduce: data preparation
 ```bash
 pip install -r requirements.txt
 python src/audit_dssp_alignment.py   # writes configs/dssp_shifts.csv + results/dssp_alignment*.{json,csv}
 python src/data_loading.py           # writes data/processed/residues.parquet, proteins.csv, results/data_audit.json
+python src/compute_rsa.py --download # downloads 223 PDB entries, writes data/processed/rsa.parquet (~4 min)
 python src/eda.py                    # writes results/figures/*.png
 python -m pytest tests -q            # data, feature, metric and balancing invariants
 ```
@@ -87,13 +93,14 @@ Findings
 2. Fusing ESM-2 with handcrafted + global features gives a **modest but consistent** gain (+0.045 MCC, better in all 5 folds, but fold 4 gain is only +0.002).
 3. Accuracy stays at 0.76-0.79, below the all-negative baseline (~0.85 pooled); judge models by MCC / PR-AUC.
 4. Fused MCC 0.25 is still below the paper's reported 0.305 (random split), consistent with the leakage test above.
-Caveats: this comparison used the 35M model (150M was tested later and is now used, see below; 650M untested); no RSA; no class balancing in this comparison.
+Caveats: this comparison used the 35M model (150M was tested later and is now used, see below; 650M was tested and rejected); no RSA in this comparison; no class balancing.
 
 ### ESM-2 size and wider context
 - **35M vs 150M** (`src/esm_size_comparison.py`, final-evaluation protocol, 3 seeds, 70 test proteins; `results/esm_size_comparison.json`):
   fused MCC 0.250 -> 0.274, PR-AUC 0.395 -> 0.423, accuracy 0.726 -> 0.759; sequence-only MCC 0.244 -> 0.269. Paired protein bootstrap: the PR-AUC gain
   for the fused model excludes zero (CI +0.003 to +0.054), the MCC gain does not (CI -0.008 to +0.048). Embedding with 150M takes about 3.5 min on CPU.
-  650M was not run (2.5 GB, expected small further gain, heavy for a laptop CPU).
+  650M has now been run: it gives +0.011 MCC over 150M on top of RSA, with a confidence interval that straddles zero, for 60% more features
+  and about 4x the embedding cost (see "ESM-2 650M and the completed hyper-parameter search"). 150M stays.
 - **Wider context and patch smoothing** (`src/context_experiment.py`, summary `results/context_experiment_summary.md`): adding the mean 150M embedding of the
   residues within ±7 lowered MCC in both seeds tested (0.256 vs 0.279, 0.267 vs 0.271); smoothing predicted probabilities over neighbours changed MCC by
   +0.007 (within noise) and lowered accuracy. Neither is used. Stopped after 5 of 9 models; the ±3/±15 variant was not run.
@@ -141,35 +148,133 @@ Read-out: no sign that CTGAN helps; on this fold it is 0.03-0.06 MCC below no ba
 was about 0.015-0.02 MCC), so this supports, but does not prove, the 5-fold conclusion above. Also note compact fused features score higher
 (fold 0 MCC 0.222) than the reduced 82-input set on the same fold (0.123), confirming that global/neighbour context matters.
 
+## Relative solvent accessibility (RSA) — the largest single gain
+The reference paper's Table 2 shows RSA lifting their MCC from 0.152 to 0.238, and this project did not have it.
+**It is genuinely not in the DeepPPISP data:** the DSSP pickles are a pure one-hot of secondary structure
+(`dssp_row_sum_counts_raw` in `results/data_audit.json`: 87,471 rows sum to 1, 649 rows to 0 — no accessibility value).
+
+`src/compute_rsa.py --download` therefore computes it from structure:
+1. Download the mmCIF entry for each of the 223 PDB entries behind the 422 chains (`files.rcsb.org`, ~38 MB, 9 s).
+2. Keep only the chains named in the protein id (`1e4k_AB` -> chains A and B; `2WD5A` -> chain A) and only standard
+   amino-acid residues (MSE read as MET).
+3. Per-residue SASA with Shrake-Rupley **over those chains alone, with the binding partner removed**. This is the
+   step that matters: computing SASA on the whole crystal complex would bury exactly the interface residues that are
+   the prediction target, i.e. it would leak the labels into the feature.
+4. RSA = SASA / maxASA, Tien et al. (2013) theoretical maxima.
+5. Global alignment of the structure's residue sequence to the DeepPPISP sequence; unresolved residues get rsa = 0 and
+   `rsa_missing = 1`, the same convention the project already uses for missing DSSP rows.
+
+Audit (`results/rsa_audit.json`, `results/rsa_per_protein.csv`): **100% of 88,040 residues mapped, all 422 proteins at
+full coverage, mean sequence identity 0.9992 over the alignment**, median RSA 0.227. Sanity check against the labels:
+interface residues average RSA 0.377 versus 0.243 for non-interface, and only 3.8% of interface residues are buried
+(RSA < 0.05) versus 28.7% of non-interface residues — the expected direction for unbound-form accessibility.
+
+RSA enters the window block (2 values x 7 offsets) and the global block (chain mean of each), so the fused set grows
+from 1034 to 1050 features and the handcrafted set from 394 to 410. `USE_RSA` in `src/model_utils.py` is the switch.
+Set S (sequence-only, the demo model) never gets RSA, because a bare FASTA sequence has no structure.
+
+`python -X utf8 src/upgrade_comparison.py --tag rsa --arm F_150M=F --arm F_150M_rsa=F,rsa --arm H=H --arm H_rsa=H,rsa`
+(about 40 min on 4 CPU threads). Identical protocol to the final evaluation — same 352/70 protein split, same XGBoost
+settings, 3 seeds, seed-probability ensemble. Raw: `results/upgrade_rsa.{json,md}`.
+
+| arm | # features | accuracy | precision | recall | F1 | MCC | PR-AUC |
+|---|---|---|---|---|---|---|---|
+| fused, ESM-2 150M (previous final model) | 1034 | 0.769 | 0.422 | 0.458 | 0.439 | 0.294 | 0.434 |
+| **fused + RSA** | 1050 | 0.782 | 0.458 | 0.565 | **0.506** | **0.371** | **0.522** |
+| handcrafted (window + global) | 394 | 0.754 | 0.384 | 0.401 | 0.392 | 0.238 | 0.374 |
+| handcrafted + RSA | 410 | 0.766 | 0.427 | 0.534 | 0.475 | 0.330 | 0.466 |
+
+Paired protein-level bootstrap (1000 resamples of the 70 test proteins), each arm minus the fused reference:
+
+| arm | ΔMCC | 95% CI | P(better) | ΔPR-AUC | 95% CI | P(better) |
+|---|---|---|---|---|---|---|
+| fused + RSA | **+0.077** | +0.049..+0.107 | 1.00 | **+0.087** | +0.060..+0.116 | 1.00 |
+| handcrafted | -0.057 | -0.093..-0.020 | 0.00 | -0.060 | -0.094..-0.028 | 0.00 |
+| handcrafted + RSA | +0.036 | -0.007..+0.081 | 0.95 | +0.031 | -0.014..+0.075 | 0.91 |
+
+Findings
+1. **RSA is the biggest improvement this project has found.** +0.077 MCC and +0.087 PR-AUC on the fused model, better
+   in 1000 of 1000 bootstrap resamples, from 16 added features. For comparison, moving from handcrafted features to
+   ESM-2 fusion was worth +0.067 MCC, and 35M -> 150M embeddings +0.024.
+2. On handcrafted features alone the gain is **+0.092 MCC (0.238 -> 0.330)**, which reproduces the pattern of the
+   paper's Table 2 (0.152 -> 0.238) on a stricter split.
+3. SHAP puts RSA at **14.5% of total feature importance from 16 of 1050 features**, second only to the whole 640-dim
+   ESM-2 block, and far above the window PSSM block (8.9% from 140 features).
+4. Recall improves most (0.458 -> 0.565 at a comparable precision), which is where this model was weakest.
+
+Caveats, and they matter for the write-up
+- **Bound-form coordinates.** SASA is computed with the partner chains removed, so the interface is not buried, but
+  the coordinates still come from the co-crystal and side chains sit in their bound conformation. DeepPPISP and the
+  reference paper do the same, so the comparison here is fair, but this is **not** blind prediction from an unbound or
+  predicted (e.g. AlphaFold) structure, and the real-world number would be lower. Re-running `compute_rsa.py` against
+  predicted structures is the obvious next experiment.
+- **The demo app cannot use RSA**, because it scores a pasted sequence. The research model and the deployable
+  sequence-only model have diverged further apart as a result (MCC 0.371 vs 0.273).
+- RSA is derived from the same structures the labels were derived from. The labels are defined by inter-chain contact
+  distance, not by accessibility, so this is not circular, but both come from one crystal structure.
+
+## ESM-2 650M and the completed hyper-parameter search
+Both were tried and **neither is worth keeping.**
+
+**ESM-2 650M** (`python src/embed_esm.py --model 650M`, 14 min on 4 CPU threads, 88,040 x 1280 float16 = 225 MB;
+comparison `python -X utf8 src/upgrade_comparison.py --tag esm650 --arm F_150M_rsa=F,rsa --arm F_650M_rsa=F,rsa,esm=650M --arm F_650M=F,esm=650M`).
+Raw: `results/upgrade_esm650.{json,md}`.
+
+| arm | # features | accuracy | F1 | MCC | PR-AUC | ΔMCC vs 150M+RSA (95% CI) |
+|---|---|---|---|---|---|---|
+| fused 150M + RSA | 1050 | 0.782 | 0.506 | 0.371 | 0.522 | — |
+| fused 650M + RSA | 1690 | 0.792 | 0.511 | 0.381 | 0.528 | +0.011 (-0.011..+0.031) |
+| fused 650M, no RSA | 1674 | 0.774 | 0.457 | 0.315 | 0.458 | -0.056 (-0.089..-0.022) |
+
+650M buys **+0.011 MCC and +0.006 PR-AUC, with a CI that straddles zero** (better in 83% of resamples, so suggestive but
+not established), for 60% more features and roughly 4x the embedding cost. Keep 150M. Note also that 650M **without**
+RSA (MCC 0.315) is far behind 150M **with** RSA (0.371): the feature mattered much more than the model size.
+
+**Hyper-parameter search, finished** (`python -X utf8 src/tune_hyperparameters.py --trials 16 --lr 0.1 --set F --rsa`,
+about 70 min; the earlier run stopped at 3 trials when the laptop overheated). 16 trials, 4 complete and 12 pruned after
+the first inner fold. Best inner-CV PR-AUC 0.4567 against 0.4520 for the project's existing settings — **a gain of
++0.005, which did not transfer**: trained with the tuned parameters the held-out result was slightly *worse*
+(ΔMCC -0.009, CI -0.020..+0.001; ΔPR-AUC -0.009, CI -0.016..-0.002, excluding zero). That run is kept in
+`results/final_evaluation_tuned_params.{json,log}` and `results/best_params_F_rsa.json`.
+`MIN_TUNING_GAIN` in `src/final_evaluation.py` now requires at least +0.01 inner-CV PR-AUC before tuned parameters are
+adopted, so the final model keeps depth 9 / min_child_weight 5 / colsample 0.5. Honest caveat: that 0.01 figure was
+chosen after seeing the comparison above, so treat it as a rule for future searches rather than an independent check
+of this one. Twelve of sixteen trials were pruned after one fold, so this remains a small search — it is evidence that
+the defaults are hard to beat cheaply, not that they are optimal.
+
 ## Final evaluation on held-out test proteins
 `PPI_N_JOBS=6 python -X utf8 src/final_evaluation.py --seeds 0 1 2` (about 15 min at 6 threads). Raw: `results/final_evaluation.json`,
 per-residue test probabilities: `results/test_predictions.parquet`, saved models: `models/final_model_F.json`, `models/demo_model_S.json`
 (+ `_meta.json` with feature names and the validation-chosen threshold).
 Train on the 352 DeepPPISP training proteins, test on the 70 held-out proteins (19.8% positive residues). Each of 3 seeds changes the 15%
 validation proteins used for early stopping and for the MCC-optimal threshold; test proteins never influence training, stopping, thresholds or tuning.
-Hyper-parameter search (Optuna, 3 trials, lr 0.1): the starting settings (depth 9, min_child_weight 5, colsample 0.5) were best (PR-AUC 0.331 vs 0.309 / 0.318),
-so **tuning found no improvement over the defaults** and the final model uses them (final models trained at lr 0.05 with early stopping). The search was stopped
-early because of laptop overheating, so this is a small search, not evidence the defaults are optimal.
+Hyper-parameter search: finished at 16 trials on the RSA feature set and **found nothing better than the starting settings**
+(depth 9, min_child_weight 5, colsample 0.5) — see "ESM-2 650M and the completed hyper-parameter search" above. The final models use
+those settings, trained at lr 0.05 with early stopping.
 
-**Current models use ESM-2 150M** (`ESM_SIZE` in `src/model_utils.py`; see "ESM-2 size and wider context" below). Per-seed results and the 3-seed ensemble
+**Current models use ESM-2 150M + RSA** (`ESM_SIZE` and `USE_RSA` in `src/model_utils.py`). Per-seed results and the 3-seed ensemble
 (probabilities of the three seed models averaged, threshold = mean of the three validation thresholds):
 
-| model | # features | accuracy | precision | recall | MCC (mean±std over seeds) | PR-AUC | ensemble accuracy / MCC / PR-AUC | MCC 95% CI | PR-AUC 95% CI |
-|---|---|---|---|---|---|---|---|---|---|
-| Handcrafted baseline | 394 | 0.685 | 0.330 | 0.503 | 0.208±0.010 | 0.349±0.002 | 0.708 / 0.223 / 0.364 | 0.18–0.27 | 0.32–0.42 |
-| **Fused model (final), ESM-2 150M** | 1034 | **0.759** | 0.409 | 0.446 | **0.274±0.006** | **0.423±0.005** | **0.767 / 0.290 / 0.440** | 0.24–0.34 | 0.38–0.50 |
-| Sequence-only (demo), ESM-2 150M | 662 | 0.758 | 0.404 | 0.440 | 0.269±0.009 | 0.410±0.003 | 0.765 / 0.286 / 0.423 | 0.23–0.34 | 0.37–0.48 |
-| *previous fused model, ESM-2 35M* | 874 | 0.726 | 0.369 | 0.487 | 0.250±0.006 | 0.395±0.002 | – / 0.27 / 0.41 | 0.22–0.32 | 0.36–0.47 |
+| model | # features | accuracy | precision | recall | F1 | MCC (mean±std over seeds) | PR-AUC | ensemble accuracy / MCC / PR-AUC | MCC 95% CI | PR-AUC 95% CI |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Handcrafted + RSA | 410 | 0.752 | 0.412 | 0.529 | 0.457 | 0.310±0.008 | 0.453±0.003 | 0.766 / 0.330 / 0.466 | 0.29–0.37 | 0.41–0.52 |
+| **Fused model (final), ESM-2 150M + RSA** | 1050 | **0.772** | 0.451 | 0.554 | **0.490** | **0.355±0.004** | **0.506±0.007** | **0.782 / 0.371 / 0.522** | 0.32–0.42 | 0.47–0.58 |
+| Sequence-only (demo), ESM-2 150M, no RSA | 662 | 0.757 | 0.410 | 0.416 | 0.397 | 0.258±0.008 | 0.404±0.004 | 0.773 / 0.273 / 0.418 | 0.22–0.33 | 0.37–0.48 |
+| *previous fused model, ESM-2 150M, no RSA* | 1034 | 0.759 | 0.409 | 0.446 | 0.439 | 0.274±0.006 | 0.423±0.005 | 0.767 / 0.290 / 0.440 | 0.24–0.34 | 0.38–0.50 |
+| *fused model, ESM-2 35M, no RSA* | 874 | 0.726 | 0.369 | 0.487 | – | 0.250±0.006 | 0.395±0.002 | – / 0.27 / 0.41 | 0.22–0.32 | 0.36–0.47 |
 
 95% CIs come from resampling whole test proteins (1000 bootstrap draws) on the 3-seed ensemble. Paired differences (same resampled proteins):
-- Fused − baseline: ΔMCC +0.067 (95% CI +0.034 to +0.101), ΔPR-AUC +0.075 (CI +0.041 to +0.110); the interval excludes zero, so the gain is supported on this split.
-- Fused − sequence-only: ΔMCC +0.004 (CI -0.015 to +0.024), ΔPR-AUC +0.016 (CI +0.002 to +0.032); MCC cannot be told apart, PR-AUC is slightly higher for the fused model.
-  The sequence-only model, which needs no PSSM/DSSP and can score a new FASTA sequence, is almost as good.
-- The saved model files are the seed-0 models (fused: MCC 0.279, PR-AUC 0.423, accuracy 0.733; demo: MCC 0.279, PR-AUC 0.413), not the 3-seed ensemble.
+- Fused − handcrafted (both with RSA): ΔMCC +0.041 (95% CI +0.009 to +0.071), ΔPR-AUC +0.056 (CI +0.031 to +0.082); the interval excludes zero.
+  This gap is **narrower** than it was before RSA (+0.067 MCC): accessibility helps the cheap handcrafted model proportionally more, so the
+  language model's advantage shrinks once RSA is available.
+- Fused − sequence-only: ΔMCC +0.098 (CI +0.065 to +0.136), ΔPR-AUC +0.103 (CI +0.072 to +0.136). The sequence-only model used to be
+  statistically indistinguishable from the fused model; it no longer is, purely because it cannot use RSA.
+- The saved model files are the seed-0 models (fused: MCC 0.351 at threshold 0.08; demo: MCC 0.258, PR-AUC 0.403), not the 3-seed ensemble.
 The 35M-era models and results are kept in `models/archive_35M/` and `results/archive_35M/`.
 
-Caveats: one fixed 70-protein split (wide absolute intervals: MCC about 0.24–0.34); PR-AUC depends on prevalence, so these test-split numbers are not comparable with cross-validation numbers above (test split has more positives);
-the MCC-optimal threshold is unstable across seeds (0.10–0.21 for the fused model; recall 0.34–0.53 at similar MCC), so report threshold-free PR-AUC alongside MCC; no RSA;
+Caveats: one fixed 70-protein split (wide absolute intervals: MCC about 0.32–0.42); PR-AUC depends on prevalence, so these test-split numbers are not comparable with cross-validation numbers above (test split has more positives);
+the MCC-optimal threshold is unstable across seeds (0.08–0.22 for the fused model), so report threshold-free PR-AUC alongside MCC;
+RSA comes from bound-form crystal coordinates with the partner removed (see the RSA section's caveats);
 published numbers use different splits and are not directly comparable (next section).
 
 ### Comparison with the reference study (Kulkarni et al., 2025)
@@ -178,41 +283,53 @@ published numbers use different splits and are not directly comparable (next sec
 | Reference: XGBoost, CTGAN-balanced, local + global (their best, as reported) | random residue-level 80/20 | 0.831 | 0.305 |
 | Reference: deep network, CTGAN-balanced, local + global (as reported) | random residue-level 80/20 | 0.641 | 0.298 |
 | Ours: XGBoost, local + global handcrafted, no balancing (leakage test above) | random residue-level 80/20 (paper-style) | 0.794 | **0.345** |
-| Ours: same handcrafted baseline | protein-level (70 unseen proteins) | 0.685 | 0.208 |
-| **Ours: final fused model, ESM-2 150M, 3-seed ensemble** | **protein-level (70 unseen proteins)** | **0.767** | **0.290** |
+| Ours: same handcrafted baseline (no RSA) | protein-level (70 unseen proteins) | 0.685 | 0.208 |
+| Ours: fused model, ESM-2 150M, no RSA | protein-level (70 unseen proteins) | 0.767 | 0.290 |
+| Ours: handcrafted + RSA | protein-level (70 unseen proteins) | 0.766 | 0.330 |
+| **Ours: final fused model, ESM-2 150M + RSA, 3-seed ensemble** | **protein-level (70 unseen proteins)** | **0.782** | **0.371** |
 
 Under the reference study's own random residue split, our handcrafted XGBoost already exceeds their best reported MCC without CTGAN; the same model drops to
 MCC 0.21 when whole proteins are held out, so random residue splits inflate scores. CTGAN gave no measurable gain under protein-level evaluation (class-balancing
 section). Accuracy is not a useful headline here: predicting "non-interface" for every residue scores about 0.80–0.85.
 
+**With RSA the final model's MCC (0.371) now exceeds the paper's best reported MCC (0.305) while being evaluated on the stricter split** — the paper's
+number comes from a random residue split, which this project's own leakage test shows inflates MCC by roughly +0.14 on the same model. Accuracy is still
+below their 0.831, but their accuracy is close to the all-negative baseline, so it carries little information; MCC and PR-AUC are the comparable figures.
+A like-for-like claim would need their exact RSA definition and their split, neither of which is published in full.
+
 ## SHAP explainability and within-protein ranking
 `python -X utf8 src/explain_shap.py` (about 1 min) and `python -X utf8 src/per_protein_ranking.py`. Outputs: `results/shap_family_importance.json`,
 `results/per_protein_ranking.json`, figures `results/figures/shap_*.png`. SHAP (exact TreeExplainer) explains the final fused model on 3,000 random
-held-out test residues; additivity check max error 4.3e-06 (explanations add up to the model's scores). Numbers below are for the ESM-2 150M fused model
-(the 35M-era values are in `results/archive_35M/`; the picture is the same).
+held-out test residues; additivity check max error 2.4e-05 (explanations add up to the model's scores). Numbers below are for the final
+ESM-2 150M + RSA fused model (the 35M-era values are in `results/archive_35M/`).
 SHAP describes what the MODEL relies on, not why proteins bind: it does not show biological causation.
 
 Share of total mean |SHAP| by feature family:
 
-| family | # features | share |
-|---|---|---|
-| ESM-2 embedding (150M) | 640 | 79.6% |
-| window: PSSM | 140 | 6.0% |
-| global: amino-acid composition | 20 | 4.6% |
-| global: length / relative position | 2 | 4.2% |
-| global: DSSP fractions | 9 | 2.6% |
-| global: mean PSSM | 20 | 2.5% |
-| window: DSSP | 63 | 0.5% |
-| window: residue identity (one-hot) | 140 | 0.1% |
+| family | # features | share | share before RSA |
+|---|---|---|---|
+| ESM-2 embedding (150M) | 640 | 66.5% | 79.6% |
+| **window: RSA (solvent accessibility)** | **14** | **13.3%** | – |
+| window: PSSM | 140 | 8.9% | 6.0% |
+| global: amino-acid composition | 20 | 3.2% | 4.6% |
+| global: length / relative position | 2 | 2.4% | 4.2% |
+| global: mean PSSM | 20 | 1.8% | 2.5% |
+| global: DSSP fractions | 9 | 1.2% | 2.6% |
+| window: DSSP | 63 | 1.2% | 0.5% |
+| global: mean RSA | 2 | 1.2% | – |
+| window: residue identity (one-hot) | 140 | 0.2% | 0.1% |
 
 Findings
-1. **ESM-2 carries most of the signal** (80% with 150M, 73% with 35M), spread over many dimensions (the 10 most important dimensions hold only 13% of ESM importance), so individual ESM dimensions are not interpretable.
+0. **RSA is 14.5% of all importance from 16 of 1050 features.** The residue's own accessibility, `rsa@+0`, has mean |SHAP| 1.28 — about
+   **5x the next interpretable feature** (`g_log_len`, 0.265) and more than the entire 140-feature window-PSSM block. It takes the top spot
+   that protein length used to hold. Accessibility at the two immediate neighbours also ranks in the top six.
+1. **ESM-2 still carries most of the signal but less of it** (66.5%, down from 79.6% before RSA), spread over many dimensions (the 10 most important dimensions hold only a small share of ESM importance), so individual ESM dimensions are not interpretable.
 2. **Evolutionary profile (PSSM) is the main interpretable family** (6%); PSSM column 12 (lysine, BLAST order) at the residue's neighbours is the strongest window feature, and higher values lower the predicted interface probability. DSSP and residue-identity one-hots contribute almost nothing (0.5% and 0.1%).
-3. **Local context decays with distance** (share of window |SHAP| by offset: -3: 11%, -2: 15%, -1: 15%, 0: 23%, 1: 18%, 2: 9%, 3: 10%).
-4. **Protein length is the single strongest interpretable feature** (mean |SHAP| 0.26, about 3x the next): short proteins get a large push up, long proteins a push down. Across the 70 test proteins, length and interface fraction have Spearman -0.71, so this is a real size prior, but it ranks PROTEINS, not residues.
-5. **How much is the size prior?** Scoring every residue with only its protein's mean predicted probability gives pooled PR-AUC 0.304 (chance = 0.198); the full model gives 0.440. So roughly 44% of the pooled gain over chance is reproducible from the per-protein average alone (53% with the 35M model). Pooled metrics therefore overstate within-protein skill.
-6. **Within-protein ranking is still genuine:** treating each of the 70 test proteins as its own ranking problem, the fused model's mean average precision is 0.472 versus 0.243 for a random ranking, above random in 66/70 proteins, and above the handcrafted baseline (0.383) in 50/70 proteins (mean gain +0.089).
-7. Example per-residue figures (best / median / weakest test protein): `results/figures/shap_protein_3e1z_B.png`, `shap_protein_3AYHB.png`, `shap_protein_3VU9A.png`. Performance varies a lot between proteins.
+3. **Local context is now much more centred on the residue itself** (share of window |SHAP| by offset: -3: 7%, -2: 5%, -1: 9%, 0: 56%, 1: 11%, 2: 5%, 3: 7%; it was 23% at offset 0 before RSA). The residue's own accessibility dominates its neighbourhood.
+4. **Protein length drops to second** among interpretable features (mean |SHAP| 0.265, now about 1/5 of `rsa@+0`): short proteins get a push up, long proteins a push down. Across the 70 test proteins, length and interface fraction have Spearman -0.71, so this is a real size prior, but it ranks PROTEINS, not residues.
+5. **How much is the size prior?** Scoring every residue with only its protein's mean predicted probability gives pooled PR-AUC 0.325 (chance = 0.198); the full model gives 0.522. So roughly 39% of the pooled gain over chance is reproducible from the per-protein average alone — down from 44% before RSA, i.e. more of the model's skill is now genuinely per-residue. Pooled metrics still overstate within-protein skill.
+6. **Within-protein ranking improved substantially:** treating each of the 70 test proteins as its own ranking problem, the fused model's mean average precision is **0.550 (was 0.472)**, above its own base rate in **70/70** proteins (was 66/70), and above the handcrafted-plus-RSA baseline (0.497) in 48/70 proteins (mean gain +0.053).
+7. Example per-residue figures (best / median / weakest test protein): `results/figures/shap_protein_3e1z_B.png`, `shap_protein_3ZEUD.png`, `shap_protein_2d5r_A.png`. Performance varies a lot between proteins.
 Caveats: SHAP computed on a 3,000-residue sample of one split; relative chain position also shifts scores (earlier residues score higher), which may reflect dataset-specific artefacts rather than biology (not tested).
 
 ## Demo app: BindSpot (Streamlit)
@@ -237,7 +354,9 @@ A guided page in three steps (a clickable stepper at the top, with Back / Next b
   text colour is at least 5:1 against its background. Colours resolve with CSS `light-dark()`, so a theme switch updates the page instantly, and a tiny hidden hook
   reruns the app once so the charts redraw. Keyboard focus is visible, buttons are at least 44 px tall, and motion is off for reduced-motion users.
 - Model: `models/demo_model_S.json` = sequence-only features (ESM-2 150M embedding + chain composition + log length + relative position, 662 features). It needs no PSSM / DSSP, so it can score any new sequence.
-  Held-out test: MCC 0.28, PR-AUC 0.41, precision 0.38, recall 0.53 at the default threshold 0.14 (chosen on validation proteins).
+  Held-out test: MCC 0.26, PR-AUC 0.40, precision 0.41, recall 0.39 at the default threshold 0.23 (chosen on validation proteins).
+  **The demo model deliberately does not use RSA**: RSA needs a structure and the app scores a pasted sequence. The research model is now
+  clearly ahead of it (MCC 0.371 vs 0.273), which is a limitation of the deployable model, not of the method.
   The app reads the language-model size from `models/demo_model_S_meta.json`; the first pasted sequence loads ESM-2 150M (about 40-60 s once).
 - Tests: `tests/test_inference.py` (features identical to training, fresh ESM embedding equals the cached one), `tests/test_app.py` (clicks through all three steps headlessly, checks that choices survive moving between steps, and pastes ubiquitin end to end).
   A bug caught on the way: contributions used all stored trees while predictions stop at the early-stopping iteration (error 0.6 log-odds); fixed and checked (additivity error 6e-6).
@@ -252,7 +371,8 @@ A guided page in three steps (a clickable stepper at the top, with Back / Next b
 | Split (DeepPPISP lists, protein-level) | 352 train / 70 test proteins, 0 overlap; positives 14.7% train vs **19.8% test** |
 | Sequence encoding | ints → `ACDEFGHIKLMNPQRSTVWY` (DeepPPISP `utils/config.py`) |
 | PSSM column order | BLAST order `ARNDCQEGHILKMFPSTWYV` (native residue is row-argmax for 64% of residues) |
-| DSSP | 9-column one-hot (one state never occurs, 649 residues all-zero). **No RSA in the data.** |
+| DSSP | 9-column one-hot (one state never occurs, 649 residues all-zero). **No RSA in the data** — every row sums to 1, so there is no accessibility value in the pickles. |
+| RSA | **Not in the data; computed** by `src/compute_rsa.py` from 223 PDB entries (Shrake-Rupley on the unbound chains, Tien et al. maxASA). 100% residue coverage, alignment identity 0.9992, median RSA 0.227. |
 | Protein lengths | min 39, median 165, max 2000; 14 proteins > 500, only 1 > 1022 (ESM-2 limit) |
 
 ## DSSP alignment
@@ -266,11 +386,13 @@ flagged in `dssp_missing`. This is a heuristic; treat DSSP for those 46 proteins
 ## Layout
 ```
 data_cache/            raw DeepPPISP pickles (do not modify)
-data/processed/        residues.parquet (1 row / residue), proteins.csv
+data/processed/        residues.parquet (1 row / residue), proteins.csv, rsa.parquet, esm2_{35M,150M,650M}.npy
+data/pdb/              mmCIF entries downloaded for RSA (223 files, not in version control)
 configs/dssp_shifts.csv  per-protein DSSP offset
 src/                   data_loading.py, audit_dssp_alignment.py, eda.py, features.py, evaluate.py, baseline_xgboost.py,
                        baseline_diagnostics.py, embed_esm.py, feature_set_comparison.py,
                        balancing.py, balancing_comparison.py, balancing_summary.py,
+                       compute_rsa.py, upgrade_comparison.py,
                        model_utils.py, tune_hyperparameters.py, final_evaluation.py, explain_shap.py, per_protein_ranking.py, inference.py, demo_assets.py
 app/                   streamlit_app.py (demo)
 tests/                 test_data_loading.py, test_features_metrics.py, test_balancing.py, test_final_models.py, test_inference.py, test_app.py

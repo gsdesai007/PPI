@@ -21,7 +21,7 @@ from model_utils import load_sets, root
 def main():
     model, meta = load_demo_model()
     FAMILIES = families(meta)
-    res, sets, y, g, is_train = load_sets(meta["esm_size"], tuple(meta["context_halves"]))
+    res, sets, y, g, is_train = load_sets(meta["esm_size"], tuple(meta["context_halves"]), meta.get("use_rsa", False))
     X = sets["S"][~is_train]
     te = res.loc[~is_train, ["protein_id", "position", "aa", "label"]].reset_index(drop=True)
     te["prob"] = model.predict_proba(X)[:, 1].astype(np.float32)

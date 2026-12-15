@@ -6,19 +6,20 @@ headless = true
 gatherUsageStats = false
 
 [theme]
-primaryColor = "#0369a1"
+primaryColor = "#005c55"
 font = "sans serif"
 
+# PPI-Bench palette (Material 3). Light = the palette; dark = the matching Material 3 dark tones (see app/streamlit_app.py).
 [theme.light]
-backgroundColor = "#f0f9ff"
-secondaryBackgroundColor = "#e6f4fd"
-textColor = "#0c3b5c"
-primaryColor = "#0369a1"
-borderColor = "#cfe3f3"
+backgroundColor = "#f7faf8"
+secondaryBackgroundColor = "#ebefed"
+textColor = "#191c1b"
+primaryColor = "#005c55"
+borderColor = "#bdc9c6"
 
 [theme.dark]
-backgroundColor = "#061523"
-secondaryBackgroundColor = "#0f2b42"
-textColor = "#e0f2fe"
-primaryColor = "#38bdf8"
-borderColor = "#1d3d59"
+backgroundColor = "#101413"
+secondaryBackgroundColor = "#272b2a"
+textColor = "#e0e3e1"
+primaryColor = "#80d5cb"
+borderColor = "#3f4947"
