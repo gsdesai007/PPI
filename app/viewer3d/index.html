@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>BindSpot 3D structure viewer</title>
+<!--
+  BindSpot 3D structure viewer: a Streamlit custom component (no build step).
+  Draws a held-out test protein's experimental structure with 3Dmol.js (BSD-3-Clause, see 3Dmol-LICENSE.txt), coloured with the
+  same probability scale as the residue tiles. Residues are numbered 1..n in sequence order (src/structure_assets.py), so
+  residue i of the prediction is residue i of the structure.
+  Linked to the page: hovering a residue tile highlights it here, hovering here highlights the tile, and a click sends
+  {name, pos, n} back to Python (n is a nonce, so the same residue can be clicked twice).
+  Talks to Streamlit with the plain component protocol (postMessage), so it needs no npm package.
+-->
+<style>
+  :root { --surface:#ffffff; --ink:#191c1b; --ink2:#3f4947; --border:#d2dcda; --brand:#005c55; --on_brand:#ffffff; --chip:#ebefed;
+          --truth:#9c573a; --ramp_lo:#dcefeb; --ramp_hi:#005c55; --focus:#005c55; }
+  html, body { margin:0; padding:0; background:transparent; font-family:"Reddit Sans", system-ui, "Segoe UI", sans-serif; color:var(--ink); }
+  #wrap { position:relative; width:100%; border-radius:16px; overflow:hidden; background:var(--surface); }
+  #v { position:absolute; inset:0; }
+  #v canvas { border-radius:16px; }
+  .bar { position:absolute; left:10px; top:10px; display:flex; gap:6px; flex-wrap:wrap; z-index:5; }
+  .tools { position:absolute; right:10px; top:10px; display:flex; gap:6px; z-index:5; }
+  button { font:600 12px/1 "Reddit Sans", system-ui, sans-serif; min-height:32px; padding:0 12px; border-radius:999px; cursor:pointer;
+           border:1px solid var(--border); background:var(--surface); color:var(--ink); transition:background 150ms ease, color 150ms ease; }
+  button:hover { background:var(--chip); }
+  button[aria-pressed="true"] { background:var(--brand); border-color:var(--brand); color:var(--on_brand); }
+  button:focus-visible { outline:3px solid var(--focus); outline-offset:2px; }
+  .tools button { width:32px; padding:0; font-size:15px; }
+  .tip { position:absolute; left:10px; bottom:10px; z-index:5; max-width:calc(100% - 180px); font-size:12.5px; line-height:1.35;
+         background:var(--surface); color:var(--ink2); border:1px solid var(--border); border-radius:10px; padding:6px 10px; }
+  .tip b { color:var(--ink); }
+  .key { position:absolute; right:10px; bottom:10px; z-index:5; font-size:11.5px; color:var(--ink2); background:var(--surface);
+         border:1px solid var(--border); border-radius:10px; padding:6px 9px; display:flex; flex-direction:column; gap:4px; }
+  .key span { display:flex; align-items:center; gap:6px; }
+  .key i { display:inline-block; border-radius:3px; }
+  .err { position:absolute; inset:0; display:grid; place-items:center; text-align:center; padding:24px; color:var(--ink2); font-size:14px; }
+  @media (prefers-reduced-motion: reduce) { * { transition:none !important; } }
+</style>
+</head>
+<body>
+<div id="wrap" role="group" aria-label="3D structure viewer">
+  <div id="v" role="img" aria-label="3D structure of the protein, coloured by predicted interface probability"></div>
+  <div class="bar" role="toolbar" aria-label="Colour the structure by">
+    <button type="button" data-mode="pred" aria-pressed="true" title="Colour by predicted probability; sticks = flagged residues">Prediction</button>
+    <button type="button" data-mode="real" aria-pressed="false" title="Highlight the real interface residues measured in experiments">Real interface</button>
+    <button type="button" data-mode="both" aria-pressed="false" title="Prediction colours plus the real interface as rust spheres">Both</button>
+  </div>
+  <div class="tools">
+    <button type="button" id="spin" aria-pressed="false" aria-label="Spin the structure" title="Spin">&#10227;</button>
+    <button type="button" id="reset" aria-label="Reset the view" title="Reset view">&#10530;</button>
+  </div>
+  <div class="tip" id="tip" aria-live="polite">Drag to rotate, scroll to zoom. Hover a residue tile or the structure.</div>
+  <div class="key" id="key" aria-hidden="true"></div>
+</div>
+<script src="3Dmol-min.js"></script>
+<script>
+(function () {
+  "use strict";
+  const send = (type, data) => window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type }, data || {}), "*");
+  const $ = (s) => document.querySelector(s);
+  let viewer = null, args = null, lastPid = null, lastSel = null, mode = "pred", hl = null, spinning = false, broken = false;
+  let flagged = new Set(), known = new Set();
+
+  function setHeight() { send("streamlit:setFrameHeight", { height: Math.ceil($("#wrap").getBoundingClientRect().height) + 2 }); }
+
+  function applyColours(c) {
+    const r = document.documentElement.style;
+    for (const [k, v] of Object.entries(c)) r.setProperty("--" + k, v);
+  }
+
+  function residueText(pos) {
+    const a = args, i = pos - 1;
+    if (!a || i < 0 || i >= a.probs.length) return "";
+    let t = `<b>${pos} ${a.seq[i]}</b> · probability ${a.probs[i].toFixed(2)}`;
+    t += flagged.has(pos) ? " · flagged" : "";
+    if (a.known) t += known.has(pos) ? " · real interface" : " · not a real interface residue";
+    return t;
+  }
+
+  function sideChain(list) { return { resi: list, not: { atom: ["N", "C", "O"] } }; }
+
+  function restyle() {
+    const a = args, c = a.colors, col = (resi) => a.cols[resi - 1] || c.neutral;
+    viewer.setStyle({}, { cartoon: { colorfunc: (at) => (mode === "real" ? (known.has(at.resi) ? c.truth : c.neutral) : col(at.resi)),
+                                     thickness: 0.4, opacity: 1 } });
+    if (mode === "real") {
+      if (known.size) viewer.addStyle(sideChain([...known]), { stick: { radius: 0.22, color: c.truth } });
+    } else {
+      if (flagged.size) viewer.addStyle(sideChain([...flagged]), { stick: { radius: 0.22, colorfunc: (at) => col(at.resi) } });
+      if (mode === "both" && known.size) viewer.addStyle({ resi: [...known], atom: "CA" }, { sphere: { radius: 0.85, color: c.truth } });
+    }
+    if (a.sel) {                                                   // the residue being explained (step 3)
+      viewer.addStyle(sideChain([a.sel]), { stick: { radius: 0.34, color: c.ink } });
+      viewer.addStyle({ resi: a.sel, atom: "CA" }, { sphere: { radius: 1.05, color: c.ink } });
+    }
+    if (hl && hl !== a.sel) {                                      // linked hover
+      viewer.addStyle(sideChain([hl]), { stick: { radius: 0.3, color: c.ink } });
+      viewer.addStyle({ resi: hl, atom: "CA" }, { sphere: { radius: 0.8, color: c.ink } });
+    }
+    viewer.render();
+    drawKey();
+  }
+
+  function drawKey() {
+    const c = args.colors, k = [];
+    if (mode !== "real") k.push(`<span><i style="width:38px;height:9px;background:linear-gradient(90deg,${c.ramp_lo},${c.ramp_hi})"></i>less &rarr; more likely</span>`,
+                               `<span><i style="width:12px;height:4px;background:${c.ramp_hi}"></i>sticks: flagged</span>`);
+    if (mode !== "pred" && args.known) k.push(`<span><i style="width:10px;height:10px;border-radius:50%;background:${c.truth}"></i>real interface</span>`);
+    if (args.sel) k.push(`<span><i style="width:10px;height:10px;border-radius:50%;background:${c.ink}"></i>residue ${args.sel}</span>`);
+    $("#key").innerHTML = k.join("");
+  }
+
+  function focusSel(animate) {
+    const a = args;
+    if (!a.sel) { viewer.zoomTo({}, animate ? 600 : 0); return; }
+    viewer.zoomTo({ within: { distance: 10, sel: { resi: a.sel } } }, animate ? 700 : 0);
+  }
+
+  // ---- link with the residue tiles on the page (same origin; silently does nothing if the page is not reachable) ----
+  function tileEl(doc, pos) { return doc.querySelector('.is-t[data-pos="' + pos + '"]'); }
+  function markTile(pos) {
+    try {
+      const doc = window.parent.document;
+      doc.querySelectorAll(".is-t.is-hl").forEach((el) => el.classList.remove("is-hl"));
+      if (pos) { const el = tileEl(doc, pos); if (el) el.classList.add("is-hl"); }
+    } catch (e) { /* page not reachable */ }
+  }
+  function highlight(pos) {
+    if (!viewer || broken || pos === hl) return;
+    hl = pos;
+    $("#tip").innerHTML = pos ? residueText(pos) : "Drag to rotate, scroll to zoom. Hover a residue tile or the structure.";
+    restyle();
+  }
+  function hookPage() {
+    try {
+      const P = window.parent, doc = P.document;
+      if (P.__bsOver) { doc.removeEventListener("mouseover", P.__bsOver); doc.removeEventListener("mouseout", P.__bsOut); }
+      P.__bsOver = (e) => { const t = e.target && e.target.closest ? e.target.closest(".is-t[data-pos]") : null; if (t) highlight(+t.dataset.pos); };
+      P.__bsOut = (e) => { const t = e.target && e.target.closest ? e.target.closest(".is-t[data-pos]") : null; if (t) highlight(null); };
+      doc.addEventListener("mouseover", P.__bsOver);
+      doc.addEventListener("mouseout", P.__bsOut);
+    } catch (e) { /* page not reachable */ }
+  }
+
+  function build(a) {
+    if (!viewer) {
+      viewer = $3Dmol.createViewer($("#v"), { backgroundColor: a.colors.surface, antialias: true });
+      viewer.setHoverDuration(60);
+    }
+    viewer.setBackgroundColor(a.colors.surface);
+    if (a.pid !== lastPid) {
+      viewer.clear();
+      viewer.addModel(a.pdb, "pdb");
+      viewer.setHoverable({}, true,
+        (at) => { if (!at) return; $("#tip").innerHTML = residueText(at.resi) + (a.click ? " · click: why?" : ""); markTile(at.resi); },
+        () => { markTile(null); });
+      viewer.setClickable({}, true, (at) => {
+        if (!args.click || !at) return;
+        send("streamlit:setComponentValue", { value: { name: args.name, pos: at.resi, n: Date.now() + Math.random() }, dataType: "json" });
+      });
+      lastPid = a.pid; lastSel = null;
+      return true;
+    }
+    return false;
+  }
+
+  function onRender(a) {
+    args = a;
+    applyColours(a.colors);
+    $("#wrap").style.height = a.height + "px";
+    flagged = new Set(); known = new Set();
+    a.probs.forEach((p, i) => { if (p >= a.thr) flagged.add(i + 1); });
+    if (a.known) a.known.forEach((k, i) => { if (k) known.add(i + 1); });
+    document.querySelectorAll(".bar button").forEach((b) => {
+      b.hidden = !a.known && b.dataset.mode !== "pred";
+    });
+    if (broken) { setHeight(); return; }
+    try {
+      const fresh = build(a);
+      restyle();
+      if (fresh) focusSel(false);
+      else if (a.sel !== lastSel) focusSel(true);
+      lastSel = a.sel;
+    } catch (e) {
+      broken = true;
+      $("#v").innerHTML = '<div class="err">The 3D view needs WebGL, which this browser or computer does not provide. Everything else on the page still works.</div>';
+    }
+    setHeight();
+  }
+
+  document.querySelectorAll(".bar button").forEach((b) => b.addEventListener("click", () => {
+    mode = b.dataset.mode;
+    document.querySelectorAll(".bar button").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+    if (viewer && args && !broken) restyle();
+  }));
+  $("#spin").addEventListener("click", () => {
+    spinning = !spinning; $("#spin").setAttribute("aria-pressed", String(spinning));
+    if (viewer && !broken) viewer.spin(spinning ? "y" : false, 0.6);
+  });
+  $("#reset").addEventListener("click", () => { if (viewer && !broken) focusSel(true); });
+
+  window.addEventListener("message", (e) => { if (e.data && e.data.type === "streamlit:render") onRender(e.data.args); });
+  hookPage();
+  send("streamlit:componentReady", { apiVersion: 1 });
+})();
+</script>
+</body>
+</html>

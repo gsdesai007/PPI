@@ -332,33 +332,43 @@ Findings
 7. Example per-residue figures (best / median / weakest test protein): `results/figures/shap_protein_3e1z_B.png`, `shap_protein_3ZEUD.png`, `shap_protein_2d5r_A.png`. Performance varies a lot between proteins.
 Caveats: SHAP computed on a 3,000-residue sample of one split; relative chain position also shifts scores (earlier residues score higher), which may reflect dataset-specific artefacts rather than biology (not tested).
 
-## Demo app: BindSpot (Streamlit)
+## Demo app: Samyoga (Streamlit)
 ```bash
 python src/demo_assets.py                 # once: precompute held-out probabilities, threshold curve, family importance
 python -m streamlit run app/streamlit_app.py
 ```
 Opens at http://localhost:8501. `.streamlit/config.toml` binds the server to `localhost` only (not reachable from other devices) and sets light and dark themes.
 Held-out proteins load in about 10 s; the first pasted sequence also loads PyTorch and ESM-2 (about 30-45 s once), later ones take seconds.
-A guided page in three steps (a clickable stepper at the top, with Back / Next buttons):
-- **1 Choose a protein:** one of the 70 held-out test proteins (the experimentally known answer is shown next to the prediction) or your own sequence
-  (plain or FASTA, 20 to 1500 residues, 20 standard amino acids, up to 5 records; a "Use example (ubiquitin)" button). Invalid input is reported next to the box.
-- **2 See the result (answer first):** a headline ("34 residues of 3e1z_B are likely to touch another protein", hotspots, and for test proteins how many real sites
-  were found and what share of flags is correct), then the protein as coloured residue tiles in groups of ten (darker = more likely, outlined = flagged,
-  orange underline = real interface). A threshold slider with a "What does this setting do?" pop-over (precision and recall against threshold).
-  Collapsed extras: an interactive probability chart (hover, drag to summarise a region) and a table with CSV download.
-- **3 Why?:** pick a hotspot or any residue; its probability against an average residue, a plain-language reason, an exact explanation chart
-  (XGBoost tree SHAP grouped into ESM-2 / composition / length / position, adds up to the model's log-odds) and the residue's neighbourhood. A collapsed
-  "How the model works and how good it is" section holds the pipeline, the held-out metrics and the limits.
-- **Design:** ui-ux-pro-max "Biotech / Life Sciences" palette (sky blue + life-science green) and the Poppins + Open Sans pairing. Sky blue means what the
-  model says, orange what experiments say; the three data colours pass every dataviz colour-vision check in light and dark (`validate_palette.js`), and every
-  text colour is at least 5:1 against its background. Colours resolve with CSS `light-dark()`, so a theme switch updates the page instantly, and a tiny hidden hook
-  reruns the app once so the charts redraw. Keyboard focus is visible, buttons are at least 44 px tall, and motion is off for reduced-motion users.
+Seven pages behind a sidebar:
+- **Home Dashboard:** the held-out headline numbers (MCC, PR-AUC, precision, recall), the distribution of predicted probabilities over every held-out
+  residue (which shows why the useful cut-off 0.23 sits far below 0.5), the three DeepPPISP sets behind the benchmark, and what has been predicted so far.
+- **PPI Prediction:** a FASTA box with a live residue count (20 to 1500 residues, 20 standard amino acids, up to 5 records), an "Upload FASTA file" picker, a
+  "Use example" button (ubiquitin) and a picker for the 70 held-out test proteins, whose experimentally known answer is then shown next to the prediction.
+  A threshold control states the precision and recall that cut-off buys. Invalid input is reported next to the box.
+- **Prediction Results:** interaction probability, classification and confidence as three tiles - the probability *is* the confidence, so no second score is
+  invented; "high" is stated on the page as twice the cut-off. Then a residue map (rows of 30 coloured tiles: darker = more likely, ink ring = flagged, rust
+  underline = real interface), the probability along the chain, the top five hotspots and a CSV export of every residue.
+- **Visualization:** the prediction painted on the crystal structure (3Dmol.js, bundled in `app/viewer3d/`, data in `results/demo_structures.json.gz`) for a
+  held-out protein, with Prediction / Real interface / Both views and hover linked to the residue tiles. A pasted sequence has no structure, so that page
+  falls back to the chain view and says why.
+- **Model Performance:** accuracy, precision, recall, F1, MCC and ROC-AUC, the ROC and precision-recall curves over every held-out residue, the confusion
+  matrix at the chosen cut-off, precision/recall and MCC against the cut-off, and the demo against the research model on the same proteins.
+- **SHAP Explainability:** the share each feature family carries across all held-out residues, the pipeline in five steps, and - for one residue of the
+  current prediction - the exact per-family contributions in log-odds, which add to the starting point to give that residue's own score.
+- **Prediction History:** every run, saved to `results/prediction_history.json` (last 50, untracked), reloadable without rescoring.
+- **Design:** the "PPI-Bench" Material 3 palette (primary teal #005C55, tertiary rust) with Archivo headlines, Reddit Sans body text and Source Code Pro
+  residues. Teal means what the model says, rust what experiments say; the two data colours pass every dataviz colour-vision check on the light and the dark
+  chart surface (`validate_palette.js`), and every text pair is at least 4.5:1 in both themes. Colours resolve with CSS `light-dark()`, so a theme switch updates
+  the page instantly, and a tiny hidden hook reruns the app once so the charts redraw. Keyboard focus is visible, buttons are at least 44 px tall, and motion is
+  off for reduced-motion users.
 - Model: `models/demo_model_S.json` = sequence-only features (ESM-2 150M embedding + chain composition + log length + relative position, 662 features). It needs no PSSM / DSSP, so it can score any new sequence.
   Held-out test: MCC 0.26, PR-AUC 0.40, precision 0.41, recall 0.39 at the default threshold 0.23 (chosen on validation proteins).
   **The demo model deliberately does not use RSA**: RSA needs a structure and the app scores a pasted sequence. The research model is now
   clearly ahead of it (MCC 0.371 vs 0.273), which is a limitation of the deployable model, not of the method.
   The app reads the language-model size from `models/demo_model_S_meta.json`; the first pasted sequence loads ESM-2 150M (about 40-60 s once).
-- Tests: `tests/test_inference.py` (features identical to training, fresh ESM embedding equals the cached one), `tests/test_app.py` (clicks through all three steps headlessly, checks that choices survive moving between steps, and pastes ubiquitin end to end).
+- Tests: `tests/test_inference.py` (features identical to training, fresh ESM embedding equals the cached one), `tests/test_app.py` (renders all seven pages headlessly,
+  runs a benchmark protein and checks the tiles against the stored probabilities, checks the confusion matrix against the held-out file and that the SHAP
+  bars add up to the residue's score, checks that choices survive moving between pages, saves and reopens a history record, and pastes ubiquitin end to end).
   A bug caught on the way: contributions used all stored trees while predictions stop at the early-stopping iteration (error 0.6 log-odds); fixed and checked (additivity error 6e-6).
 - Limits stated in the app: research prototype; partner-independent; short proteins score higher on average (size prior, see the SHAP section), so many residues can be flagged in a short chain (ubiquitin: 27 of 76);
   the threshold is a starting point, not a truth. Not for clinical or experimental decisions.
@@ -394,7 +404,7 @@ src/                   data_loading.py, audit_dssp_alignment.py, eda.py, feature
                        balancing.py, balancing_comparison.py, balancing_summary.py,
                        compute_rsa.py, upgrade_comparison.py,
                        model_utils.py, tune_hyperparameters.py, final_evaluation.py, explain_shap.py, per_protein_ranking.py, inference.py, demo_assets.py
-app/                   streamlit_app.py (demo)
+app/                   streamlit_app.py (demo), viewer3d/ (bundled 3Dmol.js component)
 tests/                 test_data_loading.py, test_features_metrics.py, test_balancing.py, test_final_models.py, test_inference.py, test_app.py
-results/               audit JSON/CSV, figures/
+results/               audit JSON/CSV, figures/, demo_structures.json.gz, prediction_history.json (untracked)
 ```
