@@ -1,0 +1,40 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root { color-scheme: light; }
+  .dark { color-scheme: dark; }
+  body {
+    @apply bg-surface text-ink font-sans antialiased dark:bg-night dark:text-night-text;
+  }
+  h1, h2, h3 { @apply font-display tracking-tight; }
+  ::selection { @apply bg-brand-light/50; }
+}
+
+@layer components {
+  .card {
+    @apply rounded-xl2 border border-surface-line/70 bg-white/80 p-6 shadow-[0_1px_2px_rgba(0,0,0,.04)]
+           dark:border-night-line dark:bg-night-card;
+  }
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-full px-5 py-2.5 text-sm font-semibold
+           transition-[transform,background-color,box-shadow] duration-200 focus-visible:outline-none
+           focus-visible:ring-2 focus-visible:ring-brand-accent focus-visible:ring-offset-2
+           focus-visible:ring-offset-surface dark:focus-visible:ring-offset-night active:scale-[.98];
+  }
+  .btn-primary { @apply btn bg-brand text-white hover:bg-brand-accent dark:bg-brand-light dark:text-brand-onDark dark:hover:bg-white; }
+  .btn-ghost   { @apply btn border border-surface-line bg-transparent text-ink hover:bg-surface-c
+                        dark:border-night-line dark:text-night-text dark:hover:bg-night-input; }
+  .chip {
+    @apply inline-flex items-center gap-1.5 rounded-full border border-surface-line bg-surface-c px-3 py-1
+           text-xs font-medium text-ink-soft dark:border-night-line dark:bg-night-input dark:text-night-mute;
+  }
+  .skel {
+    @apply animate-pulse rounded-md bg-surface-ch dark:bg-night-input;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .001ms !important; transition-duration: .001ms !important; }
+}

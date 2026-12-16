@@ -17,3 +17,6 @@ streamlit>=1.35
 
 
 #run command - python -m streamlit run app/streamlit_app.py
+#run the React app  - python api/serve.py
+fastapi>=0.110
+uvicorn>=0.27
