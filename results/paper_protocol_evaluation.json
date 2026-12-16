@@ -1,0 +1,205 @@
+{
+  "model": "F_final: XGBoost on ESM-2 150M + RSA + handcrafted window + global block",
+  "n_features": 1050,
+  "paper_reported": {
+    "accuracy": 0.831,
+    "mcc": 0.305,
+    "f1": 0.459
+  },
+  "paper_reference": "Kulkarni et al. 2025, SN Comput Sci 6:176 (XGBoost + CTGAN, handcrafted features)",
+  "random": {
+    "protocol": "random",
+    "seeds": [
+      0,
+      1,
+      2
+    ],
+    "runs": [
+      {
+        "threshold": 0.13,
+        "accuracy": 0.8579054975011359,
+        "precision": 0.537043729671124,
+        "recall": 0.5489471739933506,
+        "f1": 0.5429302155644866,
+        "mcc": 0.45885736414406864,
+        "roc_auc": 0.8628676887206828,
+        "pr_auc": 0.5850414674056034,
+        "seed": 0,
+        "best_iteration": 999,
+        "n_test": 17608,
+        "test_pos_rate": 0.1537,
+        "seconds": 191.1
+      },
+      {
+        "threshold": 0.1,
+        "accuracy": 0.8514311676510677,
+        "precision": 0.514214308028741,
+        "recall": 0.6080531954192834,
+        "f1": 0.5572105619498985,
+        "mcc": 0.4710773892016094,
+        "roc_auc": 0.8638498761199609,
+        "pr_auc": 0.5936458442121169,
+        "seed": 1,
+        "best_iteration": 998,
+        "n_test": 17608,
+        "test_pos_rate": 0.1537,
+        "seconds": 211.7
+      },
+      {
+        "threshold": 0.18,
+        "accuracy": 0.8718196274420718,
+        "precision": 0.60543580131209,
+        "recall": 0.4772811230144071,
+        "f1": 0.5337740136335468,
+        "mcc": 0.46505369945544334,
+        "roc_auc": 0.870792718954086,
+        "pr_auc": 0.597289613078429,
+        "seed": 2,
+        "best_iteration": 994,
+        "n_test": 17608,
+        "test_pos_rate": 0.1537,
+        "seconds": 203.2
+      }
+    ],
+    "mean": {
+      "threshold": 0.1367,
+      "accuracy": 0.8604,
+      "precision": 0.5522,
+      "recall": 0.5448,
+      "f1": 0.5446,
+      "mcc": 0.465,
+      "roc_auc": 0.8658,
+      "pr_auc": 0.592,
+      "test_pos_rate": 0.1537,
+      "seconds": 202.0
+    },
+    "std": {
+      "threshold": 0.033,
+      "accuracy": 0.0085,
+      "precision": 0.0388,
+      "recall": 0.0535,
+      "f1": 0.0096,
+      "mcc": 0.005,
+      "roc_auc": 0.0035,
+      "pr_auc": 0.0051,
+      "test_pos_rate": 0.0,
+      "seconds": 8.4526
+    },
+    "trivial_baseline": {
+      "accuracy": 0.8462630622444344,
+      "precision": 0.0,
+      "recall": 0.0,
+      "f1": 0.0,
+      "mcc": 0.0,
+      "pr_auc": 0.15373693775556566,
+      "roc_auc": 0.5
+    }
+  },
+  "protein": {
+    "protocol": "protein",
+    "seeds": [
+      0,
+      1,
+      2
+    ],
+    "runs": [
+      {
+        "threshold": 0.24,
+        "accuracy": 0.8371858228386205,
+        "precision": 0.4315146890499809,
+        "recall": 0.41811460258780037,
+        "f1": 0.42470897484040554,
+        "mcc": 0.32996668027785714,
+        "roc_auc": 0.8037811920932121,
+        "pr_auc": 0.41650085976711526,
+        "seed": 0,
+        "best_iteration": 182,
+        "n_test": 18819,
+        "test_pos_rate": 0.1437,
+        "seconds": 59.0
+      },
+      {
+        "threshold": 0.32,
+        "accuracy": 0.8576118178087813,
+        "precision": 0.6532333645735707,
+        "recall": 0.25290275761973874,
+        "f1": 0.36463510332199844,
+        "mcc": 0.34507268959127707,
+        "roc_auc": 0.8204251937158942,
+        "pr_auc": 0.5082113528616339,
+        "seed": 1,
+        "best_iteration": 793,
+        "n_test": 17059,
+        "test_pos_rate": 0.1616,
+        "seconds": 176.7
+      },
+      {
+        "threshold": 0.13999999999999999,
+        "accuracy": 0.7771244661756515,
+        "precision": 0.404143897996357,
+        "recall": 0.6433490395070678,
+        "f1": 0.4964340651657111,
+        "mcc": 0.3789373761404502,
+        "roc_auc": 0.8176185839382151,
+        "pr_auc": 0.4847174820734683,
+        "seed": 2,
+        "best_iteration": 348,
+        "n_test": 16157,
+        "test_pos_rate": 0.1708,
+        "seconds": 106.1
+      }
+    ],
+    "mean": {
+      "threshold": 0.2333,
+      "accuracy": 0.824,
+      "precision": 0.4963,
+      "recall": 0.4381,
+      "f1": 0.4286,
+      "mcc": 0.3513,
+      "roc_auc": 0.8139,
+      "pr_auc": 0.4698,
+      "test_pos_rate": 0.1587,
+      "seconds": 113.9333
+    },
+    "std": {
+      "threshold": 0.0736,
+      "accuracy": 0.0342,
+      "precision": 0.1115,
+      "recall": 0.16,
+      "f1": 0.0539,
+      "mcc": 0.0205,
+      "roc_auc": 0.0073,
+      "pr_auc": 0.0389,
+      "test_pos_rate": 0.0113,
+      "seconds": 48.369
+    },
+    "trivial_baseline": {
+      "accuracy": 0.8562622881130773,
+      "precision": 0.0,
+      "recall": 0.0,
+      "f1": 0.0,
+      "mcc": 0.0,
+      "pr_auc": 0.1437377118869228,
+      "roc_auc": 0.5
+    }
+  },
+  "seconds": 955.1,
+  "verdict": {
+    "paper_protocol_beats_paper": {
+      "accuracy": true,
+      "mcc": true,
+      "f1": true
+    },
+    "protein_protocol_beats_paper": {
+      "accuracy": false,
+      "mcc": true,
+      "f1": false
+    },
+    "inflation_from_random_split": {
+      "accuracy": 0.0364,
+      "mcc": 0.1137,
+      "f1": 0.116,
+      "pr_auc": 0.1222
+    }
+  }
+}

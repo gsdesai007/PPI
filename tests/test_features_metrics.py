@@ -75,9 +75,9 @@ def test_chunk_spans_cover_exactly_and_overlap():
 
 
 def test_esm_embeddings_aligned_and_finite():
-    p = ROOT / "data" / "processed" / "esm2_35M.npy"
+    p = ROOT / "data" / "processed" / "esm2_150M.npy"
     if not p.exists():
         pytest.skip("run src/embed_esm.py first")
     E = np.load(p)
     n = len(pd.read_parquet(ROOT / "data" / "processed" / "residues.parquet", columns=["label"]))
-    assert E.shape == (n, 480) and np.isfinite(E.astype(np.float32)).all()
+    assert E.shape == (n, 640) and np.isfinite(E.astype(np.float32)).all()

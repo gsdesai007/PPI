@@ -1,0 +1,169 @@
+{
+  "protocol": "random residue 80/20 (the reference paper's protocol)",
+  "paper_reported": {
+    "accuracy": 0.831,
+    "mcc": 0.305,
+    "f1": 0.459
+  },
+  "esm": "facebook/esm2_t30_150M_UR50D",
+  "use_rsa": true,
+  "warning": "These numbers are NOT comparable with the project's protein-level split. Residues of the same protein appear in both halves, which inflates every metric (measured: +0.114 MCC for the same model). Always report both.",
+  "configs": {
+    "F_paper": {
+      "set": "F",
+      "n_features": 1050,
+      "runs": [
+        {
+          "threshold": 0.13,
+          "accuracy": 0.8579054975011359,
+          "precision": 0.537043729671124,
+          "recall": 0.5489471739933506,
+          "f1": 0.5429302155644866,
+          "mcc": 0.45885736414406864,
+          "roc_auc": 0.8628676887206828,
+          "pr_auc": 0.5850414674056034,
+          "seed": 0,
+          "best_iteration": 999,
+          "seconds": 257.5
+        },
+        {
+          "threshold": 0.1,
+          "accuracy": 0.8514311676510677,
+          "precision": 0.514214308028741,
+          "recall": 0.6080531954192834,
+          "f1": 0.5572105619498985,
+          "mcc": 0.4710773892016094,
+          "roc_auc": 0.8638498761199609,
+          "pr_auc": 0.5936458442121169,
+          "seed": 1,
+          "best_iteration": 998,
+          "seconds": 261.6
+        },
+        {
+          "threshold": 0.18,
+          "accuracy": 0.8718196274420718,
+          "precision": 0.60543580131209,
+          "recall": 0.4772811230144071,
+          "f1": 0.5337740136335468,
+          "mcc": 0.46505369945544334,
+          "roc_auc": 0.870792718954086,
+          "pr_auc": 0.597289613078429,
+          "seed": 2,
+          "best_iteration": 994,
+          "seconds": 255.1
+        }
+      ],
+      "mean": {
+        "threshold": 0.1367,
+        "accuracy": 0.8604,
+        "precision": 0.5522,
+        "recall": 0.5448,
+        "f1": 0.5446,
+        "mcc": 0.465,
+        "roc_auc": 0.8658,
+        "pr_auc": 0.592,
+        "seconds": 258.0667
+      },
+      "std": {
+        "threshold": 0.033,
+        "accuracy": 0.0085,
+        "precision": 0.0388,
+        "recall": 0.0535,
+        "f1": 0.0096,
+        "mcc": 0.005,
+        "roc_auc": 0.0035,
+        "pr_auc": 0.0051,
+        "seconds": 2.6837
+      },
+      "threshold": 0.13,
+      "beats_paper": {
+        "accuracy": true,
+        "mcc": true,
+        "f1": true
+      }
+    },
+    "S_paper": {
+      "set": "S",
+      "n_features": 662,
+      "runs": [
+        {
+          "threshold": 0.08,
+          "accuracy": 0.8219559291231259,
+          "precision": 0.4407530454042082,
+          "recall": 0.588104913188031,
+          "f1": 0.5038771957588226,
+          "mcc": 0.40423728531454745,
+          "roc_auc": 0.8286157671539687,
+          "pr_auc": 0.5083521776584049,
+          "seed": 0,
+          "best_iteration": 982,
+          "seconds": 215.8
+        },
+        {
+          "threshold": 0.13,
+          "accuracy": 0.8533053157655611,
+          "precision": 0.5258333333333334,
+          "recall": 0.4661987439970447,
+          "f1": 0.49422361464656356,
+          "mcc": 0.40981063665810663,
+          "roc_auc": 0.8276924586893619,
+          "pr_auc": 0.5170636525010384,
+          "seed": 1,
+          "best_iteration": 983,
+          "seconds": 225.5
+        },
+        {
+          "threshold": 0.11,
+          "accuracy": 0.842741935483871,
+          "precision": 0.48897581792318634,
+          "recall": 0.5079423716291097,
+          "f1": 0.4982786736727668,
+          "mcc": 0.4051800674708777,
+          "roc_auc": 0.8283662320310479,
+          "pr_auc": 0.5074801796852038,
+          "seed": 2,
+          "best_iteration": 961,
+          "seconds": 210.7
+        }
+      ],
+      "mean": {
+        "threshold": 0.1067,
+        "accuracy": 0.8393,
+        "precision": 0.4852,
+        "recall": 0.5207,
+        "f1": 0.4988,
+        "mcc": 0.4064,
+        "roc_auc": 0.8282,
+        "pr_auc": 0.511,
+        "seconds": 217.3333
+      },
+      "std": {
+        "threshold": 0.0205,
+        "accuracy": 0.013,
+        "precision": 0.0348,
+        "recall": 0.0506,
+        "f1": 0.004,
+        "mcc": 0.0024,
+        "roc_auc": 0.0004,
+        "pr_auc": 0.0043,
+        "seconds": 6.1386
+      },
+      "threshold": 0.08,
+      "beats_paper": {
+        "accuracy": true,
+        "mcc": true,
+        "f1": true
+      }
+    }
+  },
+  "trivial_baseline_on_test": {
+    "accuracy": 0.8462630622444344,
+    "precision": 0.0,
+    "recall": 0.0,
+    "f1": 0.0,
+    "mcc": 0.0,
+    "pr_auc": 0.15373693775556566,
+    "roc_auc": 0.5
+  },
+  "n_test_residues": 17608
+}

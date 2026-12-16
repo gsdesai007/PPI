@@ -1,0 +1,123 @@
+{
+  "model": "demo_model_S (sequence-only, ESM-2 150M, no RSA)",
+  "threshold": 0.22999999999999998,
+  "reference_422_test70": {
+    "threshold": 0.22999999999999998,
+    "accuracy": 0.7700788737172419,
+    "precision": 0.41327231121281466,
+    "recall": 0.387221269296741,
+    "f1": 0.3998228912995351,
+    "mcc": 0.2580204099526036,
+    "roc_auc": 0.7214355600236971,
+    "pr_auc": 0.4025351001105347
+  },
+  "per_set": {
+    "ispred/Dset355": {
+      "n": 95181,
+      "pos_rate": 0.1185,
+      "threshold": 0.22999999999999998,
+      "accuracy": 0.8628,
+      "precision": 0.3354,
+      "recall": 0.1608,
+      "f1": 0.2174,
+      "mcc": 0.1647,
+      "roc_auc": 0.7019,
+      "pr_auc": 0.2481,
+      "tp": 1814,
+      "fp": 3595,
+      "fn": 9467,
+      "tn": 80305,
+      "proteins": 350,
+      "mcc_ci95_proteins": [
+        0.1392,
+        0.1914
+      ]
+    },
+    "ispred/Dset448": {
+      "n": 115741,
+      "pos_rate": 0.135,
+      "threshold": 0.22999999999999998,
+      "accuracy": 0.847,
+      "precision": 0.3546,
+      "recall": 0.1625,
+      "f1": 0.2229,
+      "mcc": 0.165,
+      "roc_auc": 0.7022,
+      "pr_auc": 0.2688,
+      "tp": 2539,
+      "fp": 4621,
+      "fn": 13085,
+      "tn": 95496,
+      "proteins": 443,
+      "mcc_ci95_proteins": [
+        0.1439,
+        0.1856
+      ]
+    },
+    "graphppis/Test_315": {
+      "n": 65331,
+      "pos_rate": 0.1432,
+      "threshold": 0.22999999999999998,
+      "accuracy": 0.8194,
+      "precision": 0.3524,
+      "recall": 0.3123,
+      "f1": 0.3312,
+      "mcc": 0.2277,
+      "roc_auc": 0.7228,
+      "pr_auc": 0.3182,
+      "tp": 2922,
+      "fp": 5369,
+      "fn": 6433,
+      "tn": 50607,
+      "proteins": 315,
+      "mcc_ci95_proteins": [
+        0.2033,
+        0.2513
+      ]
+    },
+    "ispred/Homo_TE": {
+      "n": 24766,
+      "pos_rate": 0.2247,
+      "threshold": 0.22999999999999998,
+      "accuracy": 0.7622,
+      "precision": 0.3906,
+      "recall": 0.1046,
+      "f1": 0.165,
+      "mcc": 0.1006,
+      "roc_auc": 0.6569,
+      "pr_auc": 0.3301,
+      "tp": 582,
+      "fp": 908,
+      "fn": 4982,
+      "tn": 18294,
+      "proteins": 95,
+      "mcc_ci95_proteins": [
+        0.0731,
+        0.1252
+      ]
+    }
+  },
+  "dropped_non_standard": 0,
+  "all_clean_external": {
+    "n": 301019,
+    "pos_rate": 0.1389,
+    "threshold": 0.22999999999999998,
+    "accuracy": 0.839,
+    "precision": 0.3515,
+    "recall": 0.1879,
+    "f1": 0.2449,
+    "mcc": 0.1741,
+    "roc_auc": 0.6983,
+    "pr_auc": 0.2762,
+    "tp": 7857,
+    "fp": 14493,
+    "fn": 33967,
+    "tn": 244702,
+    "proteins": 853,
+    "mcc_ci95_proteins": [
+      0.1583,
+      0.189
+    ]
+  },
+  "seconds": 500.6
+}

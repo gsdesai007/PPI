@@ -1,0 +1,150 @@
+{
+  "entries": 14215,
+  "unique_sequences": 11540,
+  "residues": 3144458,
+  "unique_residues": 2662023,
+  "binding_residues_unique": 391049,
+  "pos_rate_unique": 0.1469,
+  "external_entries_matching_deepppisp": 445,
+  "external_entries_matching_test70": 69,
+  "per_source": {
+    "ispred/Training_Set": {
+      "entries": 6066,
+      "residues": 1757296,
+      "binding": 285751,
+      "pos_rate": 0.1626,
+      "median_length": 257,
+      "dup_of_deepppisp": 0
+    },
+    "sppider/peptide": {
+      "entries": 3650,
+      "residues": 543710,
+      "binding": 53880,
+      "pos_rate": 0.0991,
+      "median_length": 35,
+      "dup_of_deepppisp": 0
+    },
+    "sppider/receptor": {
+      "entries": 2390,
+      "residues": 352655,
+      "binding": 33191,
+      "pos_rate": 0.0941,
+      "median_length": 36,
+      "dup_of_deepppisp": 1
+    },
+    "ispred/Dset355": {
+      "entries": 355,
+      "residues": 95940,
+      "binding": 11467,
+      "pos_rate": 0.1195,
+      "median_length": 254,
+      "dup_of_deepppisp": 5
+    },
+    "ispred/Dset448": {
+      "entries": 448,
+      "residues": 116500,
+      "binding": 15810,
+      "pos_rate": 0.1357,
+      "median_length": 245,
+      "dup_of_deepppisp": 5
+    },
+    "graphppis/UBtest_31": {
+      "entries": 31,
+      "residues": 6654,
+      "binding": 841,
+      "pos_rate": 0.1264,
+      "median_length": 181,
+      "dup_of_deepppisp": 8
+    },
+    "graphppis/Test_315": {
+      "entries": 315,
+      "residues": 65331,
+      "binding": 9355,
+      "pos_rate": 0.1432,
+      "median_length": 168,
+      "dup_of_deepppisp": 0
+    },
+    "deepppisp/Dset_186/train": {
+      "entries": 156,
+      "residues": 31156,
+      "binding": 4587,
+      "pos_rate": 0.1472,
+      "median_length": 164,
+      "dup_of_deepppisp": null
+    },
+    "graphppis/Train_335": {
+      "entries": 335,
+      "residues": 66366,
+      "binding": 10374,
+      "pos_rate": 0.1563,
+      "median_length": 161,
+      "dup_of_deepppisp": 318
+    },
+    "deepppisp/Dset_72/test": {
+      "entries": 9,
+      "residues": 1183,
+      "binding": 193,
+      "pos_rate": 0.1631,
+      "median_length": 102,
+      "dup_of_deepppisp": null
+    },
+    "ispred/Hetero_TE": {
+      "entries": 48,
+      "residues": 14056,
+      "binding": 1313,
+      "pos_rate": 0.0934,
+      "median_length": 232,
+      "dup_of_deepppisp": 48
+    },
+    "ispred/Homo_TE": {
+      "entries": 95,
+      "residues": 24766,
+      "binding": 5564,
+      "pos_rate": 0.2247,
+      "median_length": 229,
+      "dup_of_deepppisp": 0
+    },
+    "deepppisp/PDBset_164/train": {
+      "entries": 133,
+      "residues": 28136,
+      "binding": 4887,
+      "pos_rate": 0.1737,
+      "median_length": 158,
+      "dup_of_deepppisp": null
+    },
+    "deepppisp/Dset_72/train": {
+      "entries": 63,
+      "residues": 16957,
+      "binding": 1730,
+      "pos_rate": 0.102,
+      "median_length": 178,
+      "dup_of_deepppisp": null
+    },
+    "deepppisp/Dset_186/test": {
+      "entries": 30,
+      "residues": 5063,
+      "binding": 930,
+      "pos_rate": 0.1837,
+      "median_length": 149,
+      "dup_of_deepppisp": null
+    },
+    "graphppis/Test_60": {
+      "entries": 60,
+      "residues": 13144,
+      "binding": 2075,
+      "pos_rate": 0.1579,
+      "median_length": 183,
+      "dup_of_deepppisp": 60
+    },
+    "deepppisp/PDBset_164/test": {
+      "entries": 31,
+      "residues": 5545,
+      "binding": 1209,
+      "pos_rate": 0.218,
+      "median_length": 182,
+      "dup_of_deepppisp": null
+    }
+  },
+  "notes": [],
+  "n_notes": 0
+}
