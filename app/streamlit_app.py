@@ -35,11 +35,7 @@ from inference import (MAX_LEN, families, family_contributions, features_S, load
 
 st.set_page_config(page_title="Samyoga", page_icon=None, layout="wide", initial_sidebar_state="expanded")
 
-# ----------------------------------------------------------------------------------------------------------- design tokens
-# PPI-Bench palette (Material 3). Light values come from the palette; dark values are the matching Material 3 dark-scheme tones
-# of the same tonal palettes. Every text token is >= 4.5:1 on its surface. Data colours (model, truth) are identical in both
-# modes and validated on both chart surfaces: teal #0D9488 (one step lighter than the palette's #0F766E, whose chroma is too low
-# to read as a hue in charts) and rust #9C573A. As TEXT the rust is only 3.1:1 on the dark card, so note_ink carries it there.
+
 LIGHT = dict(page="#f7faf8", surface="#ffffff", soft="#dcefeb", ink="#191c1b", ink2="#3f4947", muted="#5f6a68", grid="#e5e9e7",
              axis="#bdc9c6", border="#d2dcda", brand="#005c55", on_brand="#ffffff", accent="#15803d",
              model="#0d9488", model_hi="#005c55", truth="#9c573a", zero="#6e7977",
